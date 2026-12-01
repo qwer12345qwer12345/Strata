@@ -112,4 +112,22 @@ The gateway skips preloading a file still being updated and records the new conv
 
 Six native cache tests and 38 Python tests passed (the focused 26 were rerun after the protocol cleanup). The V3 test covers the budget before copying, an executing job paused before commit, and a verified round trip. The gateway test covers success, write failure and child replacement. The SM86 engine is installed on the local boot path. Headless model throughput, RAM under overlapping write, and near-256K restart-and-restore validation remain pending.
 
+## November 28 benchmark and December 1 production observation
+
+The November 28 suite finished all four arms on the same engine and frozen expert profile. The configuration used the 512 MiB shared conversation floor and a 384 MiB async budget. The timed requests report decoding and prefix reuse, not an async-write A/B; the async evidence below comes from ordinary service logs.
+
+| Prior | Code decode (1,536 tokens) | Cold 29K decode (768 tokens) | Warm 29K decode (384 tokens) | Cold / warm GPU expert hits |
+| --- | ---: | ---: | ---: | ---: |
+| 0.5 (baseline) | 130.8 tok/s | 89.0 tok/s | 153.3 tok/s | 88.0% / 91.6% |
+| 0.25 | 125.4 tok/s | 79.5 tok/s | 138.7 tok/s | 85.0% / 87.7% |
+| 0 | 139.0 tok/s | 70.8 tok/s | 116.6 tok/s | 76.5% / 79.6% |
+
+No experts were fetched from disk. In the code workload, zero prior produced far more successful suffix matches: 1,106 of 1,114 suffix drafts accepted, against 42 of 72 on the baseline. The zero-prior result delivered 6.10 tokens per verification window at 43.84 ms per window, against 3.13 at 23.97 ms, and its p95 output gap rose from 28.64 to 68.32 ms. The hot-prefix outputs had the same hash across all three settings. There the zero-prior slowdown coincided with CPU expert work rising from 6.44 to 14.00 ms per window. These are throughput and latency measurements; task quality was not scored. Disabling mid-coverage adaptation at prior 0.5 yielded 117.8 / 76.4 / 148.0 tok/s on the three cases, so it stays enabled. The baseline's cached-image first content was 71.7 ms versus 5,424.1 ms on the cold image; this comparison includes the cold encoder setup.
+
+The native log covers one production engine from November 28 through shutdown on December 1, about 81.6 hours. It shows 13,192 requests with a prompt-timing record, 3,876 queued and 3,876 committed background writes, no writer failure, no disk exhaustion or engine restart, and zero expert reads from model files. The most complete full save reached 262,135 tokens (3.21 GB in 13.26 seconds); the largest observed formal disk restore was 240,513 tokens (2.96 GB in 32.72 seconds). These were separate sessions, so a restart-and-restore test of the 262,135-token archive remains unverified. Systemd recorded 29.1 GiB peak memory and 5.3 GiB peak swap.
+
+The retained gateway journal covers only part of this run. It records 1,939 async write acknowledgements at p50 120.5 ms and p95 176.5 ms, and 3,318 synchronous increments at p50 268.1 ms and p95 2,297.4 ms. These groups represent different increments selected by the budget, so they cannot be used as a paired speedup estimate. The retained journal has 11 RAM refusals across 6,179 gateway save requests. The native log separately shows 17 final save RAM refusals and 735 temporary SSD read-backs refused for RAM. The temporary tier still uses whole-image admission even for file-backed parking, and a transient refusal removes the entry. Testing the streamed parked reader for this tier, with a separate budget for retained state and preserving the entry on a transient refusal, is the next cache candidate. The formal archive directory ended near 30 GiB with 32 indexed, existing archives.
+
+For the next boot, Signal 2 and Huihui use prior 0. The benchmark runs the same production configuration as its one baseline and measures 0.25 and 0.5 as alternatives. The RAM floor, writer budget and context did not change in this step. Existing formal archives remain readable; their stored states may have been produced with the former routing preference. The timed suite uses isolated caches.
+
 [Follow-up source patch](signal2-follow-up.patch) applies on top of the existing 0.2.22 production source.

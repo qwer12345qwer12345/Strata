@@ -2348,7 +2348,7 @@ index 6d585f2fa697e1683fa2a44bacd8be0579b2306c..c51219bc2c8427f7b1f1e8cc33d62fda
   if serial:engine_request('POST','/v1/cache/unpin',{'serial':int(serial)},timeout=10)
  
 diff --git a/terminal/l2/runtime_config.py b/terminal/l2/runtime_config.py
-index b0768fd7ed0bc90ebc724fa85dcb3749f5dc5a67..250fb6c66f0035105abf8cd136c3764ce6ebfb0b 100644
+index b0768fd7ed0bc90ebc724fa85dcb3749f5dc5a67..b639c5286a7f66a7dc27b92996ed9d6987861ab5 100644
 --- a/terminal/l2/runtime_config.py
 +++ b/terminal/l2/runtime_config.py
 @@ -2,6 +2,8 @@
@@ -2375,7 +2375,7 @@ index b0768fd7ed0bc90ebc724fa85dcb3749f5dc5a67..250fb6c66f0035105abf8cd136c3764c
 +        prior = float(settings['route_prior'])
 +        if not math.isfinite(prior) or prior < 0:
 +            raise ValueError(f'Invalid route_prior in {path}')
-+        cfg.setdefault('env', {})['STRATA_ROUTE_PRIOR'] = str(prior)
++        cfg.setdefault('env', {})['STRATA_ROUTE_PRIOR'] = '0' if prior == 0 else str(prior)
 +    if 'conversation_min_free_mib' in settings:
 +        floor = settings['conversation_min_free_mib']
 +        if type(floor) is not int or floor < 0:
@@ -2753,7 +2753,7 @@ index 4cfbe047b52eee178ee484ee916830c9173ec2cd..f37567261391c2d7c4b658b754d58bc7
   def setUp(self):
    self.tmp=tempfile.TemporaryDirectory();self.calls=[];self.release=threading.Event();owner=self
 diff --git a/terminal/l2/test_runtime_config.py b/terminal/l2/test_runtime_config.py
-index 6324efd859023e3a5e5cdebabbe2fe2219dd0ac1..eaa57d94127ce3e3855a0608ea363243908cc902 100644
+index 6324efd859023e3a5e5cdebabbe2fe2219dd0ac1..0e0c326c92d02226e19af8c693e8c9adafb2455a 100644
 --- a/terminal/l2/test_runtime_config.py
 +++ b/terminal/l2/test_runtime_config.py
 @@ -3,6 +3,7 @@ import copy
@@ -2772,14 +2772,14 @@ index 6324efd859023e3a5e5cdebabbe2fe2219dd0ac1..eaa57d94127ce3e3855a0608ea363243
 +  with tempfile.TemporaryDirectory() as t, patch.dict(os.environ, {'XDG_CONFIG_HOME': t}):
 +   root = Path(t)
 +   (root/'strata').mkdir()
-+   (root/'strata/headless.json').write_text('{"route_prior": 0.25, "conversation_min_free_mib": 512, "l2_writer_budget_mib": 384}')
++   (root/'strata/headless.json').write_text('{"route_prior": 0, "conversation_min_free_mib": 512, "l2_writer_budget_mib": 384}')
 +   args = ['--conversation-cache-min-free-mib', '1536']
 +   profile = {'args': args.copy(), 'user_args': args.copy(), 'env': {'STRATA_ROUTE_PRIOR': '0.5'}, 'cwd': str(root),
 +              'boot_models': {'default': 'signal2', 'profiles': {'signal2': {}, 'huihui': {}}}}
 +   for model in ('signal2', 'huihui'):
 +    with patch.object(Path, 'read_text', autospec=True, side_effect=self.boot_cmdline(model)):
 +     _, selected = runtime.select(root, profile, root)
-+     self.assertEqual(selected['env']['STRATA_ROUTE_PRIOR'], '0.25')
++     self.assertEqual(selected['env']['STRATA_ROUTE_PRIOR'], '0')
 +     self.assertEqual(selected['env']['STRATA_L2_WRITER_BUDGET_MIB'], '384')
 +     for key in ('args', 'user_args'):
 +      self.assertEqual(selected[key], ['--conversation-cache-min-free-mib', '512'])
