@@ -2531,7 +2531,7 @@ index 6ce03268a73df7fdde1a0d38e4e9a13b83b5cd53..9dedeea8c69557b757928d5cd9504aea
          if len(report['runs']) == 1 + len(SWITCHES) and all(r['status'] == 'measured' for r in report['runs']):
              report['status'] = 'measured'
 diff --git a/terminal/l2/startup_patch_review.py b/terminal/l2/startup_patch_review.py
-index 720e4851a2c05fdbcfaae1c04e012eaffccc88e4..be54f7800c70b5e1c6a6588ebefda40fecc7a84d 100644
+index 720e4851a2c05fdbcfaae1c04e012eaffccc88e4..ba072a1bed37c5d5bbf661cfae53ce8059b8a592 100644
 --- a/terminal/l2/startup_patch_review.py
 +++ b/terminal/l2/startup_patch_review.py
 @@ -5,6 +5,7 @@ import hashlib
@@ -2542,7 +2542,7 @@ index 720e4851a2c05fdbcfaae1c04e012eaffccc88e4..be54f7800c70b5e1c6a6588ebefda40f
  import tempfile
  import time
  import zlib
-@@ -22,12 +23,20 @@ def arm(name, env=None, args=None):
+@@ -22,12 +23,15 @@ def arm(name, env=None, args=None):
  
  
  GROUPS = (
@@ -2554,18 +2554,13 @@ index 720e4851a2c05fdbcfaae1c04e012eaffccc88e4..be54f7800c70b5e1c6a6588ebefda40f
      ('upstream-cache-adaptation', (
          arm('upstream-mid-coverage-adaptation-off', {'STRATA_ADAPT_MID': '0'}),
      )),
-+    ('route-prior', (
-+        arm('route-prior-05', {'STRATA_ROUTE_PRIOR': '0.5'}),
-+        arm('route-prior-025', {'STRATA_ROUTE_PRIOR': '0.25'}),
-+        arm('route-prior-0', {'STRATA_ROUTE_PRIOR': '0'}),
-+    )),
 +    ('archive-memory', (
 +        arm('archive-ram-headroom', args={'--max-context': '221184', '--ple-row-cache': '524288'}),
 +    )),
  )
  
  
-@@ -47,6 +56,14 @@ COLD = ('cold_long', [{'role': 'system', 'content': LONG_SYSTEM},
+@@ -47,6 +51,14 @@ COLD = ('cold_long', [{'role': 'system', 'content': LONG_SYSTEM},
  HOT = ('hot_prefix', [{'role': 'system', 'content': LONG_SYSTEM},
                         {'role': 'user', 'content': 'Write 40 detailed test plans for aborted transactions. Keep going.'}], 384)
  WORKLOADS = (WARMUP, DECODE, COLD, HOT)
@@ -2580,7 +2575,7 @@ index 720e4851a2c05fdbcfaae1c04e012eaffccc88e4..be54f7800c70b5e1c6a6588ebefda40f
  CPU_PREFILL_GROUPS = {'prompt-cpu-and-batch', 'prompt-cpu-share-variants'}
  CPU_PREFILL_CASES = tuple(
      (name, '\\n'.join(RECORDS.splitlines()[start:start + count])
-@@ -112,8 +129,7 @@ def run_group(root, cfg, directory, seed, references, report, group, variants, w
+@@ -112,8 +124,7 @@ def run_group(root, cfg, directory, seed, references, report, group, variants, w
                  trial['env'].update(environment)
                  trial['env']['STRATA_PREFILL_TIMING'] = '1'
                  # Never let a trial use or clean the production spill directory.
@@ -2590,7 +2585,7 @@ index 720e4851a2c05fdbcfaae1c04e012eaffccc88e4..be54f7800c70b5e1c6a6588ebefda40f
                  for k in ('args', 'user_args'):
                      trial[k] = set_options(trial[k], storage)
                  if trial.get('vision'):
-@@ -121,7 +137,7 @@ def run_group(root, cfg, directory, seed, references, report, group, variants, w
+@@ -121,7 +132,7 @@ def run_group(root, cfg, directory, seed, references, report, group, variants, w
                      if name == 'upstream-elastic-vision':
                          trial['vision'].update(expert_lease=False, elastic=True)
                  trial_root = root
@@ -2599,7 +2594,7 @@ index 720e4851a2c05fdbcfaae1c04e012eaffccc88e4..be54f7800c70b5e1c6a6588ebefda40f
                      reference = references[name]
                      trial['exe'] = reference['exe']
                      if digest_file(trial['exe']) != reference['sha256']:
-@@ -130,7 +146,9 @@ def run_group(root, cfg, directory, seed, references, report, group, variants, w
+@@ -130,7 +141,9 @@ def run_group(root, cfg, directory, seed, references, report, group, variants, w
                      if reference.get('root'):
                          trial_root = Path(reference['root'])
                          trial['cwd'] = str(trial_root)
@@ -2610,7 +2605,7 @@ index 720e4851a2c05fdbcfaae1c04e012eaffccc88e4..be54f7800c70b5e1c6a6588ebefda40f
                  text = row.get('decode') or row.get('post_vision_decode', {})
                  cold, hot = row.get('cold_long'), row.get('hot_prefix')
                  if 'image_cold' in row and 'image_cached' in row:
-@@ -164,19 +182,40 @@ def run_suite(root, cfg, directory, settings):
+@@ -164,19 +177,34 @@ def run_suite(root, cfg, directory, settings):
      progress = directory / 'startup-patch-review-progress.json'
      latest = directory / 'startup-patch-review-latest.json'
      results = directory / 'startup-patch-review'
@@ -2629,13 +2624,7 @@ index 720e4851a2c05fdbcfaae1c04e012eaffccc88e4..be54f7800c70b5e1c6a6588ebefda40f
          groups = GROUPS if requested is None else tuple(group for group in GROUPS if group[0] in requested)
          if requested is not None and len(groups) != len(requested):
              raise ValueError('Unknown or duplicate Strata patch-review group')
-+        # The baseline already covers the production prior.
 +        prior = cfg['env'].get('STRATA_ROUTE_PRIOR', '0')
-+        groups = tuple(
-+            (name, tuple(arm for arm in variants if arm[1]['STRATA_ROUTE_PRIOR'] != prior)
-+             if name == 'route-prior' else variants)
-+            for name, variants in groups
-+        )
 +        manifest = directory / 'trial-engine.json'
 +        candidate = {}
 +        if manifest.is_file():
@@ -2653,7 +2642,7 @@ index 720e4851a2c05fdbcfaae1c04e012eaffccc88e4..be54f7800c70b5e1c6a6588ebefda40f
          if not (cfg.get('vision') or {}).get('gpu'):
              groups = tuple(g for g in groups if g[0] != 'vision-lease')
          if settings.get('lean_candidate'):
-@@ -201,13 +240,14 @@ def run_suite(root, cfg, directory, settings):
+@@ -201,13 +229,14 @@ def run_suite(root, cfg, directory, settings):
              raise ValueError('patch review needs a positive timeout per arm')
          series = settings.get('series', 1)
          final_baseline = settings.get('final_baseline', True)
@@ -2670,7 +2659,7 @@ index 720e4851a2c05fdbcfaae1c04e012eaffccc88e4..be54f7800c70b5e1c6a6588ebefda40f
          }, sort_keys=True).encode()).hexdigest()
          try:
              state = json.loads(progress.read_text())
-@@ -225,11 +265,26 @@ def run_suite(root, cfg, directory, settings):
+@@ -225,11 +254,26 @@ def run_suite(root, cfg, directory, settings):
              name == 'vision-lease' for name, _ in groups) else ()
          # Run vision in the same place for its candidate and both baseline starts.
          cpu_cases = WORKLOADS + CPU_PREFILL_CASES
@@ -2699,7 +2688,7 @@ index 720e4851a2c05fdbcfaae1c04e012eaffccc88e4..be54f7800c70b5e1c6a6588ebefda40f
          print(f'Strata 开机补丁对照：本次串行跑完 {len(plan)} 组、{arms} 次引擎启动，再开放正式 API。', flush=True)
          with tempfile.TemporaryDirectory(prefix='patch-review-seed-', dir=directory) as tmp:
              seed = Path(tmp) / 'expert-profile.bin'
-@@ -252,7 +307,10 @@ def run_suite(root, cfg, directory, settings):
+@@ -252,7 +296,10 @@ def run_suite(root, cfg, directory, settings):
                  report['pass_number'] = pass_no
                  workloads = WORKLOADS
                  timeout = arm_timeout
