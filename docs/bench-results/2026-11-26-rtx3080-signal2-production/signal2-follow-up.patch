@@ -29,10 +29,68 @@ index 1d77e66f12e5afe06e38d7035671c2e4350df81a..d177c794b2312582d6ebf61953141e14
    # unconditionally: tests/ is added at the end of this file, but the flag has to be known before it runs.
    if(STRATA_ENABLE_CUDA)
 diff --git a/engine/include/strata/core/conversation_buffer.hpp b/engine/include/strata/core/conversation_buffer.hpp
-index 5e7665412198f6144288584ace088efe6011b103..2390e28abe816d851e88868461409f35bc78381c 100644
+index 5e7665412198f6144288584ace088efe6011b103..f77a95292e5178a9d8ea1180f95bfd52e62296b9 100644
 --- a/engine/include/strata/core/conversation_buffer.hpp
 +++ b/engine/include/strata/core/conversation_buffer.hpp
-@@ -105,8 +105,12 @@ private:
+@@ -36,13 +36,30 @@ public:
+     }
+     static const char* dir_label() { return dir_path(); }
+ 
++private:
++    friend class ConversationBuffer;
++    // A disk read admitted on a small RAM budget must never allocate anonymous KV.
++    class RequireFile {
++    public:
++        RequireFile() : previous_(std::exchange(require_file_, true)) {}
++        ~RequireFile() { require_file_ = previous_; }
++        RequireFile(const RequireFile&) = delete;
++        RequireFile& operator=(const RequireFile&) = delete;
++    private:
++        bool previous_;
++    };
++
++public:
+     // Returns a pointer the caller sees as `n` usable bytes; a 64-byte header in front carries the
+     // allocation's kind for drop_pages()/deallocate().
+     static uint8_t* allocate(size_t n) {
+         const size_t total = n + kHeader;
+         if (disk_on()) {
+             if (uint8_t* p = map_file(total, true)) return p + kHeader;
++            if (require_file_) return nullptr;
+             say_failed();
++        } else if (require_file_) {
++            return nullptr;
+         }
+         uint8_t* p = map_file(total, false);   // anonymous MAP_PRIVATE
+         return p ? p + kHeader : nullptr;
+@@ -66,10 +83,26 @@ public:
+     }
+ 
+ private:
++    // Write back this bounded segment before touching the next one. Clean
++    // pages then become reclaimable; DONTNEED is only a residency hint.
++    static bool complete_segment(uint8_t* p, size_t n) noexcept {
++#if defined(__linux__)
++        uint8_t* base = p - kHeader;
++        while (::msync(base, n + kHeader, MS_SYNC) != 0)
++            if (errno != EINTR) return false;
++        (void)::madvise(base, n + kHeader, MADV_DONTNEED);
++        return true;
++#else
++        (void)p; (void)n;
++        return false;
++#endif
++    }
++
+     static constexpr size_t kHeader = 64;
+     static constexpr char kMagicFile[8] = {'S', 'B', 'S', 'E', 'G', 'F', '1', '\0'};
+     static constexpr char kMagicAnon[8] = {'S', 'B', 'S', 'E', 'G', 'A', '1', '\0'};
+     static inline std::atomic<bool> failed_{false};
++    static inline thread_local bool require_file_ = false;
+ 
+     static bool init() {
+ #if !defined(__linux__)
+@@ -105,8 +138,12 @@ private:
                  if (fd >= 0) ::unlink(path_tmp);   // unnamed from here on; gone when the mapping closes
              }
              if (fd < 0) return nullptr;
@@ -46,8 +104,42 @@ index 5e7665412198f6144288584ace088efe6011b103..2390e28abe816d851e88868461409f35
                  return nullptr;
              }
          }
+@@ -244,6 +281,33 @@ public:
+     // writes every added byte before anything reads it (STRATA_PARK_ASYNC's background copy)
+     void resize_for_overwrite(size_t n) { resize_impl(n, nullptr); }
+ 
++    enum class FileLoad { ok, backing, source };
++    template<class Read> FileLoad load_file_segments(size_t n, Read read) {
++        // Do not publish any part of the buffer until it can be read in full.
++        ConversationBuffer loaded;
++        loaded.segments_.reserve(n / segment_bytes + (n % segment_bytes != 0));
++        while (loaded.size_ < n) {
++            const size_t count = std::min(n - loaded.size_, segment_bytes);
++            Segment part;
++            try {
++                ConversationBufferBacking::RequireFile strict;
++                if (!disk_backed()) return FileLoad::backing;
++                part.reserve(count);
++            } catch (const std::bad_alloc&) {
++                return FileLoad::backing;
++            }
++            part.resize(count);   // no zero-fill: every byte comes from the validated reader
++            if (!read(part.data(), count)) return FileLoad::source;
++            if (!ConversationBufferBacking::complete_segment(part.data(), part.capacity()))
++                return FileLoad::backing;
++            loaded.segments_.push_back(std::move(part));
++            loaded.size_ += count;
++            progress_beat();
++        }
++        *this = std::move(loaded);
++        return FileLoad::ok;
++    }
++
+     // Allocation ranges include the spare capacity in the final segment.
+     template<class Fn> bool visit_allocations(Fn fn) const {
+         for (size_t i = 0; i < segments_.size(); ++i)
 diff --git a/engine/include/strata/core/conversation_file.hpp b/engine/include/strata/core/conversation_file.hpp
-index becae8382ce14e69f43383c00c2f0c9a0227e40c..735e9aa0f9a10a581e9ebb69f386aebf6f99d3c9 100644
+index becae8382ce14e69f43383c00c2f0c9a0227e40c..2b42601d4c82befa4fdc9f418897f31fbdc5c2ed 100644
 --- a/engine/include/strata/core/conversation_file.hpp
 +++ b/engine/include/strata/core/conversation_file.hpp
 @@ -14,6 +14,7 @@
@@ -58,7 +150,17 @@ index becae8382ce14e69f43383c00c2f0c9a0227e40c..735e9aa0f9a10a581e9ebb69f386aebf
  #include <string>
  #include <utility>
  #include <vector>
-@@ -162,6 +163,9 @@ struct SessionWriteOptions {
+@@ -134,6 +135,9 @@ struct SessionStatus {
+     bool published = false;
+     // write (POSIX): this filesystem cannot flush a folder (fsync EINVAL); the save succeeded without that flush
+     bool dir_flush_unsupported = false;
++    // read: temporary file-backed KV allocation/writeback failed; the file is still reusable.
++    bool backing_failed = false;
++    bool streamed_kv = false;
+ };
+ 
+ // Progress of a file transfer: (bytes done, bytes in the file).  A write reports once when its temporary file is
+@@ -162,6 +166,9 @@ struct SessionWriteOptions {
      SessionPhase phase;
      // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
      std::function<int(const char* step)> fault;
@@ -68,7 +170,7 @@ index becae8382ce14e69f43383c00c2f0c9a0227e40c..735e9aa0f9a10a581e9ebb69f386aebf
  };
  
  // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;
-@@ -248,7 +252,7 @@ uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const Se
+@@ -248,7 +255,7 @@ uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const Se
  // and the live state are untouched and no file was opened.  Not a reservation.
  // [giphoo] l2-exp v2.2: the keep-set choice alone (deepest + pinned + HEAD anchors + depth fill), no
  // capture - the incremental save plans against this list before it copies anything.
@@ -77,6 +179,16 @@ index becae8382ce14e69f43383c00c2f0c9a0227e40c..735e9aa0f9a10a581e9ebb69f386aebf
  bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, const SessionSaveLive& live,
                                const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
                                std::vector<ConversationCheckpoint>& out, std::string& why);
+@@ -273,6 +280,9 @@ struct SessionReadLimits {
+     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
+     std::function<bool(uint64_t need_bytes, std::string& why)> admit;
+     SessionProgress progress;
++    // Only parked spill restores opt in. Charge anonymous state and a bounded
++    // dirty window; stream every KV segment to a preallocated backing file.
++    bool stream_kv_to_disk = false;
+ };
+ // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
+ uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);
 diff --git a/engine/include/strata/core/conversation_snapshot.hpp b/engine/include/strata/core/conversation_snapshot.hpp
 index c0835d4405788edd2f8b2acfd1e9b1d61e332c29..700e8c1848b3af5beed51dbd6b37fc675f2ac261 100644
 --- a/engine/include/strata/core/conversation_snapshot.hpp
@@ -94,10 +206,29 @@ index c0835d4405788edd2f8b2acfd1e9b1d61e332c29..700e8c1848b3af5beed51dbd6b37fc67
                                      const ModelGeometry& g, const QsaState& draft, std::string& error);
  /// #2409: true when a restore (or a copy) on CUDA device `device` from the calling thread creates no copy stream: this
 diff --git a/engine/include/strata/core/conversation_spill.hpp b/engine/include/strata/core/conversation_spill.hpp
-index 906956c16344096634e671137e58ef60643cf81c..d4550d7800569686fe536c28341b814f40502a5b 100644
+index 906956c16344096634e671137e58ef60643cf81c..fd96e2cbf03f8bf7552b10d5de1d65f345fd3baa 100644
 --- a/engine/include/strata/core/conversation_spill.hpp
 +++ b/engine/include/strata/core/conversation_spill.hpp
-@@ -286,10 +286,11 @@ public:
+@@ -264,8 +264,8 @@ private:
+ /// The SSD tier's entries: parked conversations written as session files into this process's namespace, oldest first.
+ /// What stays in RAM per entry is only what matching needs: the token ids and picture keys of its live state and of each
+ /// checkpoint (no running state, no K/V).  put() deletes the oldest entries when the budget needs the room, and never
+-/// leaves a partial file behind; take() reads an entry back under the caller's read limits and removes it either way (a
+-/// file that does not read back is not tried again).
++/// leaves a partial file behind. A take consumes a temporary entry on success.
++/// Memory and backing-storage refusals leave it available for a later request.
+ /// Thread-safe (P2 step 2c: a background writer puts while the serve loop matches and takes): the entry list and the budget are
+ /// under one lock, a file is written and read outside it, and an entry is reached by its serial (an index can shift when the
+ /// writer drops the oldest).  An entry is listed only once its file is complete.
+@@ -279,6 +279,7 @@ public:
+         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
+         ConversationCheckpoint live;                     // ids and images only
+         std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
++        bool reading = false;
+     };
+ 
+     /// `persist`: the tier lives in the stable folder of persist->model and keeps its entries across restarts: those of the files
+@@ -286,10 +287,11 @@ public:
      /// that folder is deleted.  The folders of other fingerprints go.  Reads leave the entries in place; a per-process folder
      /// (persist null, or the stable one held by another engine) behaves as before.
      bool open(const std::filesystem::path& root, uint64_t cap, std::string& error, size_t* cleaned = nullptr,
@@ -110,7 +241,7 @@ index 906956c16344096634e671137e58ef60643cf81c..d4550d7800569686fe536c28341b814f
          tick_ = 0;
          next_serial_ = 1;
          if (adopted) *adopted = 0;
-@@ -319,7 +320,7 @@ public:
+@@ -319,28 +321,31 @@ public:
      /// lock, under a budget reserved for it.
      bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
          const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
@@ -119,7 +250,19 @@ index 906956c16344096634e671137e58ef60643cf81c..d4550d7800569686fe536c28341b814f
          std::filesystem::path f;
          {
              std::lock_guard<std::mutex> lk(mu_);
-@@ -334,13 +335,15 @@ public:
+             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
+             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
+             while (!budget_.reserve(need)) {
+-                if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
+-                size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
++                size_t victim = SIZE_MAX;
+                 for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
+-                    if (superseded_by(entries_[i], image)) victim = i;
+-                drop_locked(victim != SIZE_MAX ? victim : lru_locked());
++                    if (!entries_[i].reading && superseded_by(entries_[i], image)) victim = i;
++                if (victim == SIZE_MAX) victim = lru_locked();
++                if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
++                drop_locked(victim);
              }
              serial = next_serial_++;
              f = ns_.file_for(serial);
@@ -140,7 +283,7 @@ index 906956c16344096634e671137e58ef60643cf81c..d4550d7800569686fe536c28341b814f
          Entry e;
          if (ok) {
              e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
-@@ -348,11 +351,10 @@ public:
+@@ -348,11 +353,10 @@ public:
              for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
          }
          std::lock_guard<std::mutex> lk(mu_);
@@ -155,53 +298,162 @@ index 906956c16344096634e671137e58ef60643cf81c..d4550d7800569686fe536c28341b814f
              error = "the entry's index file could not be written";
              return false;
          }
-@@ -391,27 +393,32 @@ public:
+@@ -360,9 +364,13 @@ public:
+         e.used = ++tick_;
+         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
+         for (size_t i = entries_.size(); i-- > 0;)
+-            if (superseded_by(entries_[i], image)) drop_locked(i);
++            if (!entries_[i].reading && superseded_by(entries_[i], image)) drop_locked(i);
+         entries_.push_back(std::move(e));
+-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (a file larger than its estimate)
++        while (budget_.over() && entries_.size() > 1) {
++            const auto victim = lru_locked();
++            if (victim == SIZE_MAX) break;
++            drop_locked(victim);
++        }
+         if (serial_out) *serial_out = serial;
+         return true;
+     }
+@@ -375,7 +383,7 @@ public:
+         ConversationCache::Match m;
+         for (size_t i = entries_.size(); i-- > 0;) {
+             const Entry& e = entries_[i];
+-            if (e.cvec != cvec) continue;
++            if (e.reading || e.cvec != cvec) continue;
+             auto consider = [&](const ConversationCheckpoint& c, bool live) {
+                 const int64_t n = conversation_prefix(c, prompt, images);
+                 if (n > m.tokens) m = {i, n, live, e.serial};
+@@ -386,35 +394,58 @@ public:
+         return m;
+     }
+ 
+-    /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
+-    /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
++    /// Reserve the entry while reading outside the lock. A temporary
++    /// failure leaves both the file and its disk charge in the tier.
      bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
-                      std::string& error) {
+-                     std::string& error) {
++                     std::string& error, SessionStatus* status = nullptr,
++                     const std::function<bool(uint64_t, std::string&)>& fits = {}) {
++        SessionStatus st;
          std::filesystem::path f;
-+        uint64_t charge = 0;
-+        bool keep;
          {
              std::lock_guard<std::mutex> lk(mu_);
              const size_t i = index_locked(serial);
-             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
-             f = entries_[i].file;
+-            if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
+-            f = entries_[i].file;
 -            if (ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
-+            keep = ns_.persistent();
-+            if (keep) {   // kept: a restart finds it again; the next spill that extends it replaces it
-                 entries_[i].used = ++tick_;
-                 std::error_code ec;
-                 std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
-             } else {
+-                entries_[i].used = ++tick_;
+-                std::error_code ec;
+-                std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
+-            } else {
 -                budget_.drop(entries_[i].bytes);
-+                charge = entries_[i].bytes;
-                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+-                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
++            if (i == SIZE_MAX || entries_[i].reading) {
++                error = "no available SSD entry";
++                st.error = SessionError::io;
++                if (status) *status = st;
++                return false;
              }
++            f = entries_[i].file;
++            entries_[i].reading = true;
          }
 -        const bool keep = persistent_now();
++        bool ok = false;
          SavedConversation image;
-         size_t read = 0;
-         const bool ok = session_file_read(f.string(), id, image, read, error, limits);
-         if (!keep) {
+-        size_t read = 0;
+-        const bool ok = session_file_read(f.string(), id, image, read, error, limits);
+-        if (!keep) {
 -            std::error_code ec;
 -            std::filesystem::remove(f, ec);
-+            // The file still counts during the read and if unlinking fails.
-+            if (remove_payload(f)) {
-+                std::lock_guard<std::mutex> lk(mu_);
-+                budget_.drop(charge);
+-        } else if (!ok) {
+-            drop_serial(serial);   // (a file that does not read back is not tried again)
++        try {
++            size_t read = 0;
++            if (fits && limits.stream_kv_to_disk && ConversationBuffer::disk_backed())
++                ok = session_file_read_parked(f.string(), id, image, read, error, limits, fits, &st);
++            if (!ok && (st.error == SessionError::none || st.backing_failed ||
++                       error == "session file: the parked read needs the v2 format (use the ordinary read)")) {
++                // The ordinary reader checks the full image before allocating.
++                error.clear();
++                ok = session_file_read(f.string(), id, image, read, error, limits, &st);
 +            }
-         } else if (!ok) {
-             drop_serial(serial);   // (a file that does not read back is not tried again)
++        } catch (...) {
++            std::lock_guard<std::mutex> lk(mu_);
++            const size_t i = index_locked(serial);
++            if (i != SIZE_MAX) entries_[i].reading = false;
++            throw;
          }
-@@ -472,7 +479,6 @@ private:
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            const size_t i = index_locked(serial);
++            if (i != SIZE_MAX) {
++                entries_[i].reading = false;
++                if (ok && ns_.persistent()) {
++                    entries_[i].used = ++tick_;
++                    std::error_code ec;
++                    std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
++                } else if (ok || st.error == SessionError::invalid) {
++                    drop_locked(i);
++                }
++            }
++        }
++        if (status) *status = st;
+         if (ok) out = std::move(image);
+         return ok;
+     }
+@@ -428,12 +459,12 @@ public:
+         return take_serial(serial, id, limits, out, error);
+     }
+ 
+-    void drop(size_t i) { std::lock_guard<std::mutex> lk(mu_); drop_locked(i); }
++    void drop(size_t i) { std::lock_guard<std::mutex> lk(mu_); if (!entries_.at(i).reading) drop_locked(i); }
+     /// Drops entry `serial` and its file; false when it was not listed.
+     bool drop_serial(uint64_t serial) {
+         std::lock_guard<std::mutex> lk(mu_);
+         const size_t i = index_locked(serial);
+-        if (i == SIZE_MAX) return false;
++        if (i == SIZE_MAX || entries_[i].reading) return false;
+         drop_locked(i);
+         return true;
+     }
+@@ -448,15 +479,16 @@ public:
+         std::lock_guard<std::mutex> lk(mu_);
+         std::vector<size_t> out;
+         for (size_t i = entries_.size(); i-- > 0;)
+-            if (superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
++            if (!entries_[i].reading && superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+         return out;
+     }
+     /// Drops every entry and keeps the tier open (#879: after non-finite logits no parked conversation is kept).  Returns how many.
+     size_t clear() {
+         std::lock_guard<std::mutex> lk(mu_);
+         const size_t n = entries_.size();
+-        while (!entries_.empty()) drop_locked(entries_.size() - 1);
+-        return n;
++        for (size_t i = entries_.size(); i-- > 0;)
++            if (!entries_[i].reading) drop_locked(i);
++        return n - entries_.size();
+     }
+     void close() {
+         std::lock_guard<std::mutex> lk(mu_);
+@@ -472,12 +504,11 @@ private:
              if (entries_[i].serial == serial) return i;
          return SIZE_MAX;
      }
 -    bool persistent_now() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
      static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
      size_t lru_locked() const {
-         size_t b = 0;
-@@ -607,11 +613,18 @@ private:
+-        size_t b = 0;
+-        for (size_t i = 1; i < entries_.size(); ++i)
+-            if (entries_[i].used < entries_[b].used) b = i;
++        size_t b = SIZE_MAX;
++        for (size_t i = 0; i < entries_.size(); ++i)
++            if (!entries_[i].reading && (b == SIZE_MAX || entries_[i].used < entries_[b].used)) b = i;
+         return b;
+     }
+     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
+@@ -607,11 +638,18 @@ private:
          while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (the cap is now smaller than what was kept)
          return entries_.size();
      }
@@ -222,7 +474,7 @@ index 906956c16344096634e671137e58ef60643cf81c..d4550d7800569686fe536c28341b814f
          entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
      }
      static ConversationCheckpoint stub(const ConversationCheckpoint& c) {
-@@ -624,7 +637,7 @@ private:
+@@ -624,7 +662,7 @@ private:
      SpillNamespace ns_;
      SpillBudget budget_;
      std::vector<Entry> entries_;
@@ -897,7 +1149,7 @@ index c9f267e425efe33ea3a75c485d2c05d726312904..6da8076b01db84d965103750a014af43
                  for (int i = 0; i < 200 && !landed; ++i) {
                      std::this_thread::sleep_for(std::chrono::milliseconds(50));
 diff --git a/engine/src/core/conversation_file_v2.inc b/engine/src/core/conversation_file_v2.inc
-index 97d66141e52b8d664425b96a9138dc3a675d06b4..f6045c4a80c4e5df3895f6037dbac0ff87815e6c 100644
+index 97d66141e52b8d664425b96a9138dc3a675d06b4..56a0b2087df0c1d2b7ec7d5779ac8124585fb460 100644
 --- a/engine/src/core/conversation_file_v2.inc
 +++ b/engine/src/core/conversation_file_v2.inc
 @@ -233,7 +233,7 @@ private:
@@ -1117,7 +1369,7 @@ index 97d66141e52b8d664425b96a9138dc3a675d06b4..f6045c4a80c4e5df3895f6037dbac0ff
      }
 -    std::vector<V2SegReader> readers_;
 -    V2SegReader* meta = nullptr;
-+    std::optional<V2SegReader> reader;
++    std::optional<V2SegReader> reader{};
  };
  
  bool v2_get_counts(V2In& in, V2Counts& c) {
@@ -1127,29 +1379,131 @@ index 97d66141e52b8d664425b96a9138dc3a675d06b4..f6045c4a80c4e5df3895f6037dbac0ff
      for (auto& g : c.geometry) if (!in.i64(g)) return false;
      uint64_t cv = 0;
      if (!in.i64(c.layer_lo) || !in.i64(c.layer_hi) || !in.u64(cv)) return false;
-@@ -1009,9 +1029,10 @@ bool read_v2_loaded_common(V2Io& io, uint64_t size, const V2Dir& dir, uint64_t p
+@@ -936,7 +956,7 @@ bool v2_verify_structure(const std::string& path, std::string& error) {
+     return v2_verify_loaded(io, dir, error);
+ }
+ 
+-bool get_payload_v2(V2In& in, const V2Counts& c, SavedConversation& s) {
++bool get_payload_v2(V2In& in, const V2Counts& c, SavedConversation& s, bool stream_kv, SessionStatus& st) {
+     s.geometry = c.geometry;
+     s.layer_lo = c.layer_lo;
+     s.layer_hi = c.layer_hi;
+@@ -961,9 +981,19 @@ bool get_payload_v2(V2In& in, const V2Counts& c, SavedConversation& s) {
+             if (!n) continue;
+             if (!in.take_seg(1, (uint16_t) l, (uint32_t) p, r)) return false;
+             ConversationBuffer* b = v2_img_part(k, p);
+-            *b = {};
+-            b->resize((size_t) n);
+-            if (!b->visit(0, (size_t) n, [&](uint8_t* q, size_t cn, size_t) { return r->read(q, cn); })) return false;
++            if (stream_kv) {
++                const auto loaded = b->load_file_segments((size_t)n, [&](uint8_t* q, size_t len) { return r->read(q, len); });
++                if (loaded == ConversationBuffer::FileLoad::backing) {
++                    st.error = SessionError::storage;
++                    st.backing_failed = true;
++                    return in.fail("temporary K/V backing allocation or writeback failed");
++                }
++                if (loaded != ConversationBuffer::FileLoad::ok) return false;
++            } else {
++                *b = {};
++                b->resize_for_overwrite((size_t)n);
++                if (!b->visit(0, (size_t)n, [&](uint8_t* q, size_t len, size_t) { return r->read(q, len); })) return false;
++            }
+             in.left -= n;
+         }
+     }
+@@ -1009,46 +1039,57 @@ bool read_v2_loaded_common(V2Io& io, uint64_t size, const V2Dir& dir, uint64_t p
                             const std::function<bool(uint64_t, std::string&)>* fits, SessionStatus& st) {
      (void) id;
      if (dir.payload_raw != payload) { st.error = SessionError::invalid; error = "session file: payload size disagrees with the directory"; return false; }
-+    const uint64_t prefetch_bytes = (uint64_t) std::max(0, v2_readahead_depth() - 1) * (kV2BlkMax + 12);
-     if (fits) {
+-    if (fits) {
 -        // transients only: one decompressed block pair, the small vectors, a margin
 -        const uint64_t light = sat_add(sat_add(kV2BlkMax * 2, (uint64_t) 1 << 20), session_read_peak_bytes(0));
-+        // Keep the transient safety margin and account for any opted-in read-ahead.
-+        const uint64_t light = sat_add(sat_add(kV2BlkMax * 2, (uint64_t) 1 << 20), session_read_peak_bytes(prefetch_bytes));
-         if (limits.admit) {
-             std::string why;
-             if (!limits.admit(light, why)) {
-@@ -1022,7 +1043,7 @@ bool read_v2_loaded_common(V2Io& io, uint64_t size, const V2Dir& dir, uint64_t p
-         }
-     } else if (limits.admit) {
+-        if (limits.admit) {
+-            std::string why;
+-            if (!limits.admit(light, why)) {
+-                st.error = SessionError::memory;
+-                error = "session file: " + why;
+-                return false;
+-            }
+-        }
+-    } else if (limits.admit) {
++    const bool stream_kv = fits && limits.stream_kv_to_disk;
++    const uint64_t prefetch_bytes = (uint64_t) std::max(0, v2_readahead_depth() - 1) * (kV2BlkMax + 12);
++    // FileSource's aligned I/O buffer plus working/read-ahead block buffers.
++    const uint64_t light = sat_add(sat_add(kV2BlkMax * 2, (uint64_t) 1 << 20), session_read_peak_bytes(prefetch_bytes));
++    auto admit = [&](uint64_t amount) {
++        if (!limits.admit) return true;
          std::string why;
 -        if (!limits.admit(session_read_peak_bytes(payload), why)) {
-+        if (!limits.admit(sat_add(session_read_peak_bytes(payload), prefetch_bytes), why)) {
-             st.error = SessionError::memory;
+-            st.error = SessionError::memory;
+-            error = "session file: " + why;
+-            return false;
+-        }
+-    }
++        if (limits.admit(amount, why)) return true;
++        st.error = SessionError::memory;
++        error = "session file: " + why;
++        return false;
++    };
++    if (!admit(fits ? light : sat_add(session_read_peak_bytes(payload), prefetch_bytes))) return false;
+     SavedConversation parsed;
+     V2In in{&io, &dir, 0, payload, error, limits};
+     V2Counts counts;
+     if (!v2_get_counts(in, counts)) { st.error = SessionError::invalid; return false; }
+     if (fits) {
+-        // every size is known now: ids+imgs+state live and per checkpoint, then the K/V parts
+-        uint64_t total = 0;
+-        for (const auto& k : counts.cks)
+-            total = sat_add(sat_add(sat_add(sat_add(total, k.ids * 4), k.imgs * 16),
+-                                    sat_add(sat_add(k.gdn, k.ple), sat_add(k.tails, k.dead))),
+-                            k.block_pos);
++        uint64_t state = 0;
++        for (const auto& k : counts.cks) {
++            for (const uint64_t n : {sat_mul(k.ids, sizeof(int32_t)), sat_mul(k.imgs, sizeof(ConversationImageKey)),
++                                     k.gdn, k.ple, k.tails, k.dead, k.block_pos})
++                state = sat_add(state, n);
++        }
++        uint64_t total = state;
++        uint64_t mappings = 0;
+         for (const auto& l : counts.layers)
+-            for (size_t p = 0; p < 5; ++p) total = sat_add(total, l.parts[p]);
++            for (const auto p : l.parts) {
++                total = sat_add(total, p);
++                mappings = sat_add(mappings, p / ConversationBuffer::segment_bytes + (p % ConversationBuffer::segment_bytes != 0));
++            }
+         std::string why;
+         if (!(*fits)(total, why)) {
+             st.error = SessionError::storage;
              error = "session file: " + why;
              return false;
-@@ -1373,7 +1394,9 @@ bool saveinc_impl(const std::string& path, const SavedConversation& meta, const
+         }
++        if (stream_kv) {
++            // Only one destination segment is dirty at a time. The checkpoint
++            // arrays remain anonymous, and the directory of mapped segments
++            // plus their page tables stay resident.
++            const uint64_t working = sat_add(light, ConversationBuffer::segment_bytes);
++            const uint64_t segment_tables = sat_mul(mappings, 4096);
++            // One 8-byte PTE per 4 KiB on the headless Linux builds. The
++            // anonymous arrays and exact on-disk directory size are separate.
++            const uint64_t page_tables = (total - state) / 512;
++            if (!admit(sat_add(working, sat_add(state, sat_add(segment_tables, page_tables))))) return false;
++        }
+     }
+-    if (!get_payload_v2(in, counts, parsed)) { st.error = SessionError::invalid; return false; }
++    st.error = SessionError::invalid;
++    if (!get_payload_v2(in, counts, parsed, stream_kv, st)) return false;
+     if (in.left) { st.error = SessionError::invalid; error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }
+     if (in.next_seg != dir.segments.size()) {
+         st.error = SessionError::invalid;
+@@ -1058,6 +1099,7 @@ bool read_v2_loaded_common(V2Io& io, uint64_t size, const V2Dir& dir, uint64_t p
+     image = std::move(parsed);
+     bytes = (size_t) size;
+     st.error = SessionError::none;
++    st.streamed_kv = stream_kv;
+     return true;
+ }
+ 
+@@ -1373,7 +1415,9 @@ bool saveinc_impl(const std::string& path, const SavedConversation& meta, const
      st = {};
  
      st.error = SessionError::invalid;
@@ -1160,7 +1514,7 @@ index 97d66141e52b8d664425b96a9138dc3a675d06b4..f6045c4a80c4e5df3895f6037dbac0ff
      if (!meta.kv.empty()) { error = "saveinc: meta carries K/V"; return false; }
      V2RW f;
      std::string why;
-@@ -1432,12 +1455,12 @@ bool saveinc_impl(const std::string& path, const SavedConversation& meta, const
+@@ -1432,12 +1476,12 @@ bool saveinc_impl(const std::string& path, const SavedConversation& meta, const
          }
          if (fr) ++n_fresh;
      }
@@ -1175,7 +1529,7 @@ index 97d66141e52b8d664425b96a9138dc3a675d06b4..f6045c4a80c4e5df3895f6037dbac0ff
              error = "saveinc: a fresh keep slot points outside meta.checkpoints";
              return false;
          }
-@@ -1497,7 +1520,7 @@ bool saveinc_impl(const std::string& path, const SavedConversation& meta, const
+@@ -1497,7 +1541,7 @@ bool saveinc_impl(const std::string& path, const SavedConversation& meta, const
              out.u64(k.ids); out.u64(k.imgs); out.u64(k.used);
              out.u64(k.gdn); out.u64(k.ple); out.u64(k.tails); out.u64(k.dead); out.u64(k.block_pos);
          } else {
@@ -1184,7 +1538,7 @@ index 97d66141e52b8d664425b96a9138dc3a675d06b4..f6045c4a80c4e5df3895f6037dbac0ff
          }
      }
      out.u64(kv.size());
-@@ -1547,7 +1570,7 @@ bool saveinc_impl(const std::string& path, const SavedConversation& meta, const
+@@ -1547,7 +1591,7 @@ bool saveinc_impl(const std::string& path, const SavedConversation& meta, const
                  out.continue_segment(std::move(rs));
              }
          } else {
@@ -1331,10 +1685,10 @@ index 531c77ccdc55b64af4f91ccec1ceed2d2b6cecd8..edc982dbe0f8aa4b8fbc89cf9b4113c9
          v3_remove_segments(path, created); return false;
      }
 diff --git a/engine/src/core/conversation_spill_test.cpp b/engine/src/core/conversation_spill_test.cpp
-index dc43716bd840330cab2dcbd5d92f01ecfe076af9..b43f56d9044d248397257917c7cc3b301bff0521 100644
+index dc43716bd840330cab2dcbd5d92f01ecfe076af9..7d9fa5fd7b74de0d5a99c7f757245dd2f051a570 100644
 --- a/engine/src/core/conversation_spill_test.cpp
 +++ b/engine/src/core/conversation_spill_test.cpp
-@@ -236,6 +236,38 @@ int main() {
+@@ -236,6 +236,144 @@ int main() {
      std::string err;
      check(!SpillNamespace().open(root / "notes.txt" / "sub", err) && !err.empty(), "a root that cannot be a folder is refused with a reason");
  
@@ -1369,6 +1723,112 @@ index dc43716bd840330cab2dcbd5d92f01ecfe076af9..b43f56d9044d248397257917c7cc3b30
 +              "V3: spill writes respect the current disk floor");
 +        check(fs::is_regular_file(archive / "manifest"), "V3: spill cleanup leaves the durable archive intact");
 +    }
++
++#if defined(__linux__)
++    if (const char* path = std::getenv("STRATA_TEST_SPILL_BACKING")) {
++        // The marked test runs this part on real disk, not /tmp (which can be tmpfs).
++        const fs::path dir = fs::path(path) / ("strata-spill-backing-" + std::to_string(std::random_device{}()));
++        const fs::path backing = dir / "parked";
++        fs::create_directories(backing);
++        setenv("STRATA_CONV_DISK_DIR", backing.c_str(), 1);
++        const SessionFileIdentity id{91, 92};
++        ConversationSpill spill;
++        constexpr uint64_t MiB = 1 << 20;
++        constexpr uint64_t kv_bytes = GiB;
++        constexpr uint64_t state_bytes = 112 * MiB;
++        constexpr uint64_t admit_bytes = 441 * MiB; // free budget in a logged 75K refusal
++        check(spill.open(dir / "spill", 2 * GiB, err), "disk-backed spill: open");
++        uint64_t serial = 0;
++        {
++            SavedConversation image;
++            image.live.ids.resize(75000, 1);
++            image.live.gdn.assign(state_bytes, 0x7c);
++            image.checkpoints.resize(1);
++            image.checkpoints[0].ids.resize(70000, 1);
++            image.checkpoints[0].gdn.assign(state_bytes, 0x2c);
++            image.kv.resize(1);
++            image.kv[0].k.resize(kv_bytes);
++            image.kv[0].k.visit(0, kv_bytes, [](uint8_t* q, size_t n, size_t at) {
++                std::memset(q, (int)(at / ConversationBuffer::segment_bytes + 1), n);
++                return true;
++            });
++            check(spill.put(image, id, err, &serial), "disk-backed spill: write large synthetic snapshot");
++        }
++        const auto item = spill.find(serial);
++        if (!item) return 1;
++        const auto charge = spill.bytes();
++        SessionStatus st;
++        SavedConversation out;
++        out.live.ids = {17};
++        SessionReadLimits limits;
++        limits.admit = [](uint64_t need, std::string& why) {
++            if (need <= admit_bytes) return true;
++            why = "test RAM refusal";
++            return false;
++        };
++        check(!spill.take_serial(serial, id, limits, out, err, &st) && st.error == SessionError::memory &&
++              spill.find(serial) && spill.bytes() == charge && fs::exists(item->file) &&
++              out.live.ids == std::vector<int32_t>({17}), "disk-backed spill: whole-image refusal retains cache and caller state");
++
++        limits.stream_kv_to_disk = true;
++        auto fits = [](uint64_t n, std::string&) { return n >= kv_bytes + 2 * state_bytes; };
++        fs::remove(backing);
++        err.clear();
++        check(!spill.take_serial(serial, id, limits, out, err, &st, fits) && st.error == SessionError::memory &&
++              spill.find(serial) && spill.bytes() == charge && fs::exists(item->file) &&
++              ConversationBuffer::disk_backed(), "disk-backed spill: failed backing retries full admission without disabling disk");
++        fs::create_directories(backing);
++        err.clear();
++        auto rss_kib = [] {
++            std::ifstream in("/proc/self/status");
++            for (std::string line; std::getline(in, line);)
++                if (line.rfind("VmRSS:", 0) == 0) return std::stoul(line.substr(6));
++            return 0ul;
++        };
++        const auto before = rss_kib();
++        std::atomic<bool> stop{false};
++        unsigned long sampled_peak = before;
++        uint64_t charged_peak = 0;
++        limits.admit = [&](uint64_t need, std::string& why) {
++            charged_peak = std::max(charged_peak, need);
++            if (need <= admit_bytes) return true;
++            why = "test RAM refusal";
++            return false;
++        };
++        std::thread sampler([&] {
++            while (!stop.load()) {
++                sampled_peak = std::max(sampled_peak, rss_kib());
++                std::this_thread::sleep_for(std::chrono::milliseconds(2));
++            }
++        });
++        const auto start = std::chrono::steady_clock::now();
++        const bool loaded = spill.take_serial(serial, id, limits, out, err, &st, fits);
++        const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
++        stop.store(true);
++        sampler.join();
++        sampled_peak = std::max(sampled_peak, rss_kib());
++        check(loaded && st.streamed_kv && !spill.find(serial) && !fs::exists(item->file) && spill.bytes() == 0 &&
++              out.live.ids.size() == 75000 && out.live.gdn.size() == state_bytes &&
++              out.live.gdn.back() == 0x7c && out.checkpoints.size() == 1 && out.checkpoints[0].gdn.size() == state_bytes &&
++              out.checkpoints[0].gdn.back() == 0x2c && out.kv.size() == 1 && out.kv[0].k.size() == kv_bytes,
++              "disk-backed spill: bounded restore consumes the source on success");
++        if (loaded) {
++            check(out.kv[0].k.visit(0, kv_bytes, [](const uint8_t* q, size_t n, size_t at) {
++                return std::all_of(q, q + n, [&](uint8_t b) { return b == at / ConversationBuffer::segment_bytes + 1; });
++            }), "disk-backed spill: all restored KV bytes match");
++        }
++        std::fprintf(stderr, "spill restore: payload=%llu MiB, RAM estimate=%llu MiB, "
++                     "sampled RSS before=%lu KiB peak=%lu KiB, read %.3f s\n",
++                     (unsigned long long)((kv_bytes + 2*state_bytes) / MiB),
++                     (unsigned long long)(charged_peak / MiB), before, sampled_peak, elapsed);
++        out = {};
++        spill.close();
++        fs::remove_all(dir, ec);
++        std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
++        fs::remove_all(root, ec);
++        return failures != 0;
++    }
++#endif
 +
      // the entries: written as session files, the oldest go first, matched like the RAM cache, read back exactly
      {
@@ -1836,7 +2296,7 @@ index 019a375ce2adf36fb2bb05e5622d9c26acb4ba57..0329add6572cef1e4c91017cfe4c8b8e
      for (int sufficient_after = 1; sufficient_after <= 4; ++sufficient_after) {
          std::vector<ConversationCheckpoint> chain{checkpoint(100), checkpoint(300), checkpoint(300)};
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index d78bd71ce69187dbdb777530a97045740dfa3331..bfa0e3d034620871dce64bc21ae3bb1f5546ddb1 100644
+index d78bd71ce69187dbdb777530a97045740dfa3331..48e78b83e3ac79ac77cbfcca426330e1d45af496 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
 @@ -13668,6 +13668,10 @@ int main(int argc, char** argv) {
@@ -2110,7 +2570,77 @@ index d78bd71ce69187dbdb777530a97045740dfa3331..bfa0e3d034620871dce64bc21ae3bb1f
                          strata::core::SessionStatus st;
                          if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st)) {
                              refuse(err, st.error, st.published);
-@@ -22249,7 +22268,7 @@ int main(int argc, char** argv) {
+@@ -20125,27 +20144,45 @@ int main(int argc, char** argv) {
+                     const uint64_t sp_bytes = sp_entry->bytes;
+                     strata::core::SavedConversation image;
+                     std::string why;
++                    strata::core::SessionStatus read_status;
++                    uint64_t estimate = 0;
++                    std::optional<uint64_t> available_before;
+                     try {
+                         strata::core::SessionReadLimits limits;
+                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                         pools_budget.shrink((size_t) -1);
+-                        limits.admit = [floor, &o](uint64_t need, std::string& w) {
++                        limits.admit = [&](uint64_t need, std::string& w) {
+                             const auto mem = strata::core::sample_host_memory();
+-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
+-                                                                        need, floor)) return true;
++                            estimate = need;
++                            available_before = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
++                            if (strata::core::conversation_memory_admit(available_before, need, floor)) return true;
+                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
+                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
+                             return false;
+                         };
++                        limits.stream_kv_to_disk = true;
++                        limits.progress = [](uint64_t, uint64_t) { strata::core::progress_beat(); };
+                         if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
+-                                (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
+-                            spill.take_serial(sp.serial, *spill_id, limits, image, why))
+-                            from_ssd = true;
+-                        else
+-                            spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
++                                (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why)) {
++                            from_ssd = spill.take_serial(sp.serial, *spill_id, limits, image, why, &read_status,
++                                [&](uint64_t image_bytes, std::string& w) {
++                                    // This candidate goes straight to the live slot; it does not need
++                                    // an extra parking slot. Bound its size and its backing disk use.
++                                    if (image_bytes > ((uint64_t) o.conversation_cache_mib << 20)) {
++                                        w = "the SSD snapshot exceeds the conversation cache byte budget";
++                                        return false;
++                                    }
++                                    std::error_code ec;
++                                    const auto disk = std::filesystem::space(strata::core::ConversationBufferBacking::dir_label(), ec);
++                                    const uint64_t disk_floor = (uint64_t) o.session_min_free_mib << 20;
++                                    if (!ec && disk.available >= disk_floor && image_bytes <= disk.available - disk_floor)
++                                        return true;
++                                    w = "not enough space for temporary K/V backing";
++                                    return false;
++                                });
++                        }
+                     } catch (const std::bad_alloc&) {
+                         why = "not enough RAM to read it";
+-                        spill.drop_serial(sp.serial);
+                     }
+                     if (from_ssd) {
+                         std::lock_guard<std::mutex> lk(spill_cost_mu);
+@@ -20154,6 +20191,14 @@ int main(int argc, char** argv) {
+                                              "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n", sp_tokens,
+                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
+                                      spill.size(), (unsigned long long) (spill.bytes() >> 20));
++                        if (read_status.streamed_kv && available_before) {
++                            const auto after = strata::core::available_host_bytes();
++                            std::fprintf(stderr, "strata serve: SSD readback streamed K/V: RAM estimate %llu MiB, "
++                                                 "available before %llu MiB, after %s MiB\n",
++                                         (unsigned long long)(estimate >> 20),
++                                         (unsigned long long)(*available_before >> 20),
++                                         after ? std::to_string(*after >> 20).c_str() : "unknown");
++                        }
+                         incoming.emplace(std::move(image));
+                         taken = sp;   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
+                     } else {
+@@ -22249,7 +22294,7 @@ int main(int argc, char** argv) {
              std::vector<int32_t> drafts(DS, 0), window(WS), outv(WS);
              std::vector<float> dprob(DS, 0.0f);
              std::array<float, 8> dwin_s{};   // the probabilities the current window was chosen from (STRATA_SPEC_COST)
@@ -2119,7 +2649,7 @@ index d78bd71ce69187dbdb777530a97045740dfa3331..bfa0e3d034620871dce64bc21ae3bb1f
              static std::FILE* const df2_trace = [] { const char* tf = std::getenv("STRATA_SPEC_TRACE"); return tf != nullptr && tf[0] != '\0' ? std::fopen(tf, "a") : nullptr; }();
              static const bool trace_nopick = std::getenv("STRATA_SPEC_TRACE_NOPICK") != nullptr;   // the lookup draft is logged but never taken
              std::array<int32_t, 8> tr_d{};
-@@ -23274,21 +23293,26 @@ int main(int argc, char** argv) {
+@@ -23274,21 +23319,26 @@ int main(int argc, char** argv) {
                  bool from_sfx = false;
                  int sfx_pad = 0;      // a learning stretch's lookup window longer than the proposal: the filler rows (DraftPolicy::Pick::pad)
                  int sfx_match = 0;
@@ -2149,7 +2679,7 @@ index d78bd71ce69187dbdb777530a97045740dfa3331..bfa0e3d034620871dce64bc21ae3bb1f
                          for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                      }
                  }
-@@ -23402,7 +23426,7 @@ int main(int argc, char** argv) {
+@@ -23402,7 +23452,7 @@ int main(int argc, char** argv) {
                  const int T_mtp = T;
                  T += chain_n;
                  const bool timed_round = !first_window;
@@ -2158,7 +2688,7 @@ index d78bd71ce69187dbdb777530a97045740dfa3331..bfa0e3d034620871dce64bc21ae3bb1f
                  if (p + T > o.max_context) break;
                  window[0] = x;
                  for (int i = 1; i < T_mtp; ++i)
-@@ -23806,8 +23830,9 @@ int main(int argc, char** argv) {
+@@ -23806,8 +23856,9 @@ int main(int argc, char** argv) {
                      source_policy.defer_cost(std::max<int64_t>(p + T - 1, p + a + 1 + S_mtp), T,
                                               std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                  if (df2_trace != nullptr && timed_round) {
@@ -2170,7 +2700,7 @@ index d78bd71ce69187dbdb777530a97045740dfa3331..bfa0e3d034620871dce64bc21ae3bb1f
                      for (int i = 0; i < 7; ++i) std::fprintf(df2_trace, " %.4f", (double) dwin_s[(size_t) i]);
                      std::fprintf(df2_trace, " |");
                      for (int i = 0; i < 7; ++i) std::fprintf(df2_trace, " %d", (int) tr_d[(size_t) i]);
-@@ -24588,6 +24613,7 @@ int main(int argc, char** argv) {
+@@ -24588,6 +24639,7 @@ int main(int argc, char** argv) {
                  helper_bytes_before = bytes;
              }
          }
@@ -2178,7 +2708,7 @@ index d78bd71ce69187dbdb777530a97045740dfa3331..bfa0e3d034620871dce64bc21ae3bb1f
          save_profile("exit");   // #477: QUIT, or the server closed stdin
  #if defined(STRATA_USE_HIP) && defined(__linux__)
          kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope
-@@ -25656,7 +25682,7 @@ int main(int argc, char** argv) {
+@@ -25656,7 +25708,7 @@ int main(int argc, char** argv) {
                  const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                  if (kd > 0 && pk.lookup) {
                      dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
