@@ -757,6 +757,8 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         const char* v = std::getenv(name);
         return v && std::strcmp(v, "1") == 0;
     };
+    static_assert(ReadyExpertDag::max_experts >= kMaxSplitMulti &&
+                  ReadyExpertDag::capacity >= 2*kMaxTasks + 3*kMaxSplitMulti);
     if (env_one("STRATA_POOL_READY")) ready_ = std::make_unique<ReadyExpertDag>();
     ready_host_ = host_works_;
     if (const char* v = std::getenv("STRATA_POOL_READY_HOST")) {
@@ -838,6 +840,13 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
                             if (v[0] >= '0' && v[0] <= '3' && v[1] == '\0') cluster_fixed_ = v[0]-'0';
                             else std::fprintf(stderr, "strata: invalid STRATA_POOL_CLUSTER_GRADE (use 0..3), automatic\n");
                         }
+                        if (const char* v = std::getenv("STRATA_POOL_CLUSTER_THRESHOLDS")) {
+                            if (!parse_cluster_thresholds(v, cluster_gate_.thresholds))
+                                std::fprintf(stderr, "strata: invalid STRATA_POOL_CLUSTER_THRESHOLDS; using defaults (six comma-separated up0,up1,up2,down0,down1,down2)\n");
+                        }
+                        const auto& th = cluster_gate_.thresholds;
+                        std::fprintf(stderr, "strata: cluster thresholds up %.4g/%.4g/%.4g down %.4g/%.4g/%.4g\n",
+                                     th.up[0], th.up[1], th.up[2], th.down[0], th.down[1], th.down[2]);
                         std::fprintf(stderr, "strata: cluster gate G0..G%d, host CPU %d; worker CPU:group",
                                      cluster_max_, topo_.host_core);
                         for (size_t i = 0; i < cores.size(); ++i)
@@ -1598,7 +1607,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             dep_nb_ = nb;
             dep_k_gu_ = std::max(1, std::min((int)f.n_ff, (tiles + nb - 1)/nb));
             dep_k_dn_ = std::max(1, std::min((int)f.n_embd, (tiles + nb - 1)/nb));
-            ready_->reset(nb, dep_k_gu_, dep_k_dn_, ready_grade_+1);
+            ready_->reset(nb, dep_k_gu_, dep_k_dn_, ready_grade_+1, spin_before_sleep_);
             const auto a = std::chrono::steady_clock::now();
             run_phase(9, n_+1);
             const auto b = std::chrono::steady_clock::now();
