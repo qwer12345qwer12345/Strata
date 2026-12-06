@@ -30,6 +30,8 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool_plan.hpp"
+#include "strata/kernels/cpu/ready_expert_dag.hpp"
+#include "strata/kernels/cpu/cluster_gate.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -420,7 +422,14 @@ private:
     std::unique_ptr<DepExpert[]> dep_;   // kMaxSplitMulti
     bool dep_on_ = true;                 // STRATA_POOL_DEP, read once in the constructor
     int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1;   // the current batch: experts, gate/up tasks per expert, down tasks per expert
-    void dep_task(int i);
+    void dep_task(int i, bool ready = false);
+    void ready_drain(int home);
+    bool ready_host_ = false, cluster_on_ = false;
+    int cluster_max_ = 0, cluster_fixed_ = -1, ready_grade_ = 0;
+    std::atomic<int> ready_park_grade_{3};
+    std::vector<int> ready_group_;  // P = 0, each complete E cluster = 1..3
+    std::unique_ptr<ReadyExpertDag> ready_;
+    ClusterGate cluster_gate_;
     // Diagnostic (STRATA_DIAG_POOL=1, a measuring build only): where the time of run_split_multi_native goes.
     struct alignas(64) DiagW {
         std::atomic<int64_t> busy{0}, wake{0}, tasks{0};
