@@ -695,6 +695,9 @@ struct ExpertDispatch {
     int64_t fetch_admitted = 0;
     bool fetch_log_on = false;          ///< STRATA_ADAPT_FETCH_VERIFY: keep the admissions for a read-back
     std::vector<std::pair<int64_t, int32_t>> fetch_log;   ///< (layer * n_expert + expert, slot)
+    // Opt-in single-window telemetry. Distinct non-VRAM weights, not physical DMA bus bytes.
+    bool spec_measure = false;
+    uint64_t spec_misses = 0, spec_miss_bytes = 0, spec_entries = 0, spec_union = 0;
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows
     int64_t multi_entries = 0;     ///< routed (token, expert) entries the CPU served in verify windows
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).

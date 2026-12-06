@@ -185,6 +185,13 @@ option(STRATA_OWN_CPU_QUANT "CPU expert pool on the Strata quant layer (src/quan
 
 if(STRATA_BUILD_CONVERSATION_TESTS)
   enable_testing()
+  add_executable(adaptive_fuzzy_test tests/core/adaptive_fuzzy_test.cpp)
+  target_include_directories(adaptive_fuzzy_test PRIVATE include)
+  add_test(NAME adaptive_fuzzy_test COMMAND adaptive_fuzzy_test)
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME fuzzy_vocab_guard_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/build_fuzzy_vocab_guard.py --self-test)
+  endif()
   add_executable(conversation_cache_test src/core/conversation_cache_test.cpp)
   target_include_directories(conversation_cache_test PRIVATE include)
   add_test(NAME conversation_cache_test COMMAND conversation_cache_test)

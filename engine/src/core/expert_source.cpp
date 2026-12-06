@@ -5653,6 +5653,26 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
     }();
+    if (d.spec_measure) {
+        // kind: -1 CPU, 0 VRAM, 1 host/PCIe, 2 peer, -2 skipped.
+        // The single-stage non-split verify calls once per layer. Count each valid
+        // routed expert once, and count the real layer's weight bytes for each miss.
+        for (int64_t i = 0; i < n; ++i) {
+            if (ids[i] < 0 || ids[i] >= d.n_expert || kind[i] == -2) continue;
+            ++d.spec_entries;
+            bool first = true, cold_first = true;
+            const bool cold = kind[i] == -1 || kind[i] == 1;
+            for (int64_t j = 0; j < i; ++j) if (ids[j] == ids[i] && kind[j] != -2) {
+                first = false;
+                if (kind[j] == -1 || kind[j] == 1) cold_first = false;
+            }
+            if (first) ++d.spec_union;
+            if (cold && cold_first) {
+                ++d.spec_misses;
+                d.spec_miss_bytes += lay.blob_bytes(d.layers);
+            }
+        }
+    }
     const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
     bool any_cpu = false;
     for (int64_t i = 0; i < n; ++i)
