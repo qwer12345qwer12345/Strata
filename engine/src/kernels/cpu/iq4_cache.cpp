@@ -28,27 +28,49 @@ size_t Cache::env_budget() noexcept {
     if(errno||*end||n>std::numeric_limits<size_t>::max()/1048576)return 0;
     return size_t(n)*1048576;
 }
+unsigned Cache::env_min_hits() noexcept {
+    const char* p=std::getenv("STRATA_CPU_VNNI_CACHE_MIN_HITS");
+    if(!p||!*p)return 3;
+    for(const char* c=p;*c;++c)if(*c<'0'||*c>'9')return 3;
+    char* end=nullptr;errno=0;unsigned long n=std::strtoul(p,&end,10);
+    return errno||*end||n==0||n>std::numeric_limits<unsigned>::max()?3:unsigned(n);
+}
 Cache::Cache(size_t budget,size_t slots,unsigned min_hits):budget_(budget),min_hits_(std::max(1u,min_hits)){
 #if defined(__linux__)
     // Charge fixed metadata plus conservative per-entry control-block reserve.
     // This is a mapping + reserved metadata budget, not total process RSS.
     if(!supported(Isa::avx2))return;
-    slots=std::min({slots,size_t(65536),budget/(sizeof(Entry)+512)});
-    try{entries_.resize(slots);used_=entries_.capacity()*(sizeof(Entry)+512);}
+    // Do not silently truncate the dense model key space.
+    if(!slots||slots>budget/(sizeof(Entry)+512))return;
+    try{entries_.resize(slots);
+        if(entries_.capacity()>budget/(sizeof(Entry)+512)){std::vector<Entry>().swap(entries_);return;}
+        used_=entries_.capacity()*(sizeof(Entry)+512);}
     catch(const std::bad_alloc&){budget_=0;}
 #else
     (void)slots;
 #endif
 }
-void Cache::reap(){for(auto& e:entries_)if(e.retired&&(!e.value||e.value.use_count()==1)){
-    if(e.value)used_-=e.value->bytes();
-    e=Entry{};
-}}
-void Cache::retire(uint64_t key){std::lock_guard<std::mutex> lock(mu_);for(auto& e:entries_)if(e.valid&&e.key==key)e.retired=true;reap();}
+void Cache::clear(Entry& e){if(e.value)used_-=e.value->bytes();e=Entry{};}
+void Cache::reap(Entry& e){if(e.retired&&(!e.value||e.value.use_count()==1))clear(e);}
+void Cache::retire_locked(Entry& e){e.retired=true;e.hits=0;reap(e);}
+void Cache::retire(uint64_t key){std::lock_guard<std::mutex> lock(mu_);if(key<entries_.size())retire_locked(entries_[size_t(key)]);}
+void Cache::retire_resident(uint64_t first,const int32_t* resident,size_t n){
+    if(!resident||first>=entries_.size())return;
+    std::lock_guard<std::mutex> lock(mu_);
+    n=std::min(n,entries_.size()-size_t(first));
+    for(size_t i=0;i<n;++i)if(resident[i]>=0)retire_locked(entries_[size_t(first)+i]);
+}
+Cache::Lease Cache::lookup(uint64_t key){
+    if(key>=entries_.size())return {};
+    std::lock_guard<std::mutex> lock(mu_);Entry& e=entries_[size_t(key)];reap(e);
+    if(e.retired||!e.value)return {};
+    e.stamp=++clock_;if(e.hits<std::numeric_limits<unsigned>::max())++e.hits;
+    return e.value;
+}
 size_t Cache::charged() const {std::lock_guard<std::mutex> lock(mu_);return used_;}
 Cache::Lease Cache::acquire(uint64_t key,const Shape (&shape)[3],Build build,void* ctx){
 #if defined(__linux__)
-    if(entries_.empty()||!build)return {};
+    if(key>=entries_.size()||!build)return {};
     size_t blocks=0,offsets[3];
     for(int i=0;i<3;++i){if(shape[i].n<=0||shape[i].n%128||shape[i].rows<=0)return {};
         size_t n=size_t(shape[i].n/128),r=size_t(shape[i].rows);
@@ -59,20 +81,18 @@ Cache::Lease Cache::acquire(uint64_t key,const Shape (&shape)[3],Build build,voi
     size_t page=size_t(page0);
     if(blocks>(std::numeric_limits<size_t>::max()-page+1)/66)return {};
     size_t bytes=((blocks*66+page-1)/page)*page;
-    std::lock_guard<std::mutex> lock(mu_);reap();
-    Entry* entry=nullptr;Entry* victim=nullptr;
-    for(auto& e:entries_){if(e.valid&&e.key==key){entry=&e;break;}
-        if(!e.valid||(!e.value&&(!victim||(victim->valid&&e.stamp<victim->stamp))))victim=&e;}
-    if(!entry){if(!victim)return {};entry=victim;*entry=Entry{};entry->valid=true;entry->key=key;}
+    std::lock_guard<std::mutex> lock(mu_);
+    Entry* entry=&entries_[size_t(key)];reap(*entry);
     if(entry->retired)return {};
     entry->stamp=++clock_;if(entry->hits<std::numeric_limits<unsigned>::max())++entry->hits;
     if(entry->value){for(int i=0;i<3;++i){auto m=entry->value->matrix(i);if(m.n!=shape[i].n||m.rows!=shape[i].rows)return {};}
         return entry->value;}
     if(entry->hits<min_hits_||bytes>budget_||used_>budget_)return {};
     while(bytes>budget_-used_){Entry* old=nullptr;
-        for(auto& e:entries_)if(&e!=entry&&e.value&&e.value.use_count()==1&&(!old||e.stamp<old->stamp))old=&e;
+        for(auto& e:entries_)if(&e!=entry&&e.value&&e.value.use_count()==1&&
+            (!old||e.retired||(!old->retired&&e.stamp<old->stamp)))old=&e;
         if(!old)return {};
-        used_-=old->value->bytes();*old=Entry{};
+        clear(*old);
     }
     try{
         auto x=std::shared_ptr<Expert>(new Expert);

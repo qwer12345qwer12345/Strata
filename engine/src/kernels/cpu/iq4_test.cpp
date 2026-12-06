@@ -26,7 +26,7 @@ static const int16_t fixture6[128]={-8172,-6796,442,-3780,2886,4504,-4964,1463,-
 static const int16_t fixture7[128]={-11712,6080,204,5256,9056,-232,1302,5264,-2214,2872,-5,-5388,6436,18208,-8116,6692,-5800,4884,-7316,18016,7676,8160,-14696,668,-3002,-7660,-3810,5544,10048,7744,3660,3928,-14576,3612,-6304,10304,1080,148,-9984,11104,4684,-6964,-9944,1446,-756,5756,-3766,3074,2384,4312,4432,13720,-2818,-3108,8288,9624,-8148,-7676,13,4492,-4532,-3106,2978,16000,-1291,-1522,4556,-4808,-1405,-7524,20080,-6192,-6840,3198,-5080,359,8384,-132,7348,-296,-1518,-4776,2444,10256,-15184,6704,2008,3142,-2814,18112,5932,2034,14136,-2372,-7964,2037,-17248,-401,1442,5900,1008,-1491,14736,7016,-2204,-1919,6828,-4160,-6824,-3838,12912,-14160,-11840,44,7744,2252,8400,8704,-4540,4090,568,4352,14072,11160,-5844,3276,-7100,4220};
 static void report(const char* name,Error e){double cos=e.cross/std::sqrt(e.ref2*e.approx2),rel=std::sqrt(e.err2/e.ref2);std::printf("%s cosine=%.9f rel_L2=%.9f max_abs=%.9f\n",name,cos,rel,e.maxabs);check(cos>0.99&&rel<0.13,"weight quality gate");}
 int main(int argc,char** argv){
-    check(supported(Isa::avx2),"AVX2+FMA+F16C required for this test");
+    if(!supported(Isa::avx2)){std::puts("SKIP: AVX2 unavailable");return 77;}
     for(unsigned i=0;i<65536;++i){auto h=uint16_t(i);if((h&0x7c00)!=0x7c00)check(float_to_half(half_to_float(h))==h,"half exhaustive roundtrip");}
     std::vector<Block> b(R*N/128),u(b.size());std::vector<uint16_t>s(b.size()),us(b.size());Error e6,e7,eg;Block fb;uint16_t fs;
     check(encode(fixture6,0.02f,fb,fs,&e6),"fixture6");report("TQK6 fixture",e6);

@@ -1,5 +1,8 @@
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "strata/kernels/cpu/pool.hpp"
+#if defined(STRATA_CPU_IQ4)
+#include "strata/kernels/cpu/iq4_runtime.hpp"
+#endif
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -1258,6 +1261,11 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 } else if (mode_ == 5) {
                     float* ff[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+#if defined(STRATA_CPU_IQ4)
+                    if (iq4_jobs_ && iq4_jobs_[e].lease)
+                        native_iq4_gu_rows(iq4_jobs_[e], mjobs_[e].nt, ff, r0, r1);
+                    else
+#endif
                     if (narithmetic_ == NativeArithmetic::WindowInvariant)
                         native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
                     else
@@ -1271,6 +1279,11 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 } else {
                     const void* hq[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+#if defined(STRATA_CPU_IQ4)
+                    if (iq4_jobs_ && iq4_jobs_[e].lease)
+                        native_iq4_down_rows(iq4_jobs_[e], mjobs_[e].nt, mjobs_[e].out, r0, r1);
+                    else
+#endif
                     if (narithmetic_ == NativeArithmetic::WindowInvariant)
                         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
                     else
@@ -1327,6 +1340,11 @@ void ExpertPool::dep_task(int i) {
         const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
         float* ff[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+#if defined(STRATA_CPU_IQ4)
+        if (iq4_jobs_ && iq4_jobs_[e].lease)
+            native_iq4_gu_rows(iq4_jobs_[e], mjobs_[e].nt, ff, r0, r1);
+        else
+#endif
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
             native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
         else
@@ -1341,7 +1359,14 @@ void ExpertPool::dep_task(int i) {
     int expect = 0;
     SplitBufMulti& sb = split_multi_[(size_t) e];
     if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
-        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+        for (int t = 0; t < mjobs_[e].nt; ++t) {
+#if defined(STRATA_CPU_IQ4)
+            if (iq4_jobs_ && iq4_jobs_[e].lease)
+                native_quant_h_iq4(f, sb.ff[t], sb.hq[t], iq4_jobs_[e], t);
+            else
+#endif
+                native_quant_h(f, sb.ff[t], sb.hq[t]);
+        }
         d.quant.store(2, std::memory_order_release);
     } else {
         while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
@@ -1351,6 +1376,11 @@ void ExpertPool::dep_task(int i) {
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+#if defined(STRATA_CPU_IQ4)
+    if (iq4_jobs_ && iq4_jobs_[e].lease)
+        native_iq4_down_rows(iq4_jobs_[e], mjobs_[e].nt, mjobs_[e].out, r0, r1);
+    else
+#endif
     if (narithmetic_ == NativeArithmetic::WindowInvariant)
         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     else
@@ -1459,13 +1489,18 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
+void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic, iq4::Job* iqjobs) {
     if (n <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         mjobs_ = jobs + b0;
+#if defined(STRATA_CPU_IQ4)
+        iq4_jobs_ = iqjobs ? iqjobs + b0 : nullptr;
+#else
+        (void)iqjobs;
+#endif
         nfmt_ = &f;
         narithmetic_ = arithmetic;
         if (dep_on_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
@@ -1493,6 +1528,10 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         for (int e = 0; e < nb; ++e)
             for (int t = 0; t < mjobs_[e].nt; ++t)
                 if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
+#if defined(STRATA_CPU_IQ4)
+                else if (iq4_jobs_ && iq4_jobs_[e].lease)
+                    native_quant_h_iq4(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t], iq4_jobs_[e], t);
+#endif
                 else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
@@ -1509,6 +1548,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     }
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
     mode_ = 0;
+    iq4_jobs_ = nullptr;  // all normal and dependency-mode row tasks have drained
     const auto t_end = std::chrono::steady_clock::now();
     ms_drain_ += std::chrono::duration<double, std::milli>(t_end - t0).count();
     if (diag_pool_on()) {

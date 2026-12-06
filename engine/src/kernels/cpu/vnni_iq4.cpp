@@ -211,6 +211,7 @@ template<int M,bool V> AVX2 __attribute__((noinline)) void pair_row(Matrix g,Mat
         :"rax","r8","r9","cc","memory","ymm0","ymm1","ymm2","ymm3","ymm4","ymm5","ymm6","ymm7",
          "ymm8","ymm9","ymm10","ymm11","ymm12","ymm13","ymm14","ymm15");
 }
+#include "iq4_m6.inl"
 #undef IQ4_DECODE
 #undef IQ4_DOT
 #undef IQ4_TOKEN
@@ -218,15 +219,15 @@ template<int M,bool V> AVX2 __attribute__((noinline)) void pair_row(Matrix g,Mat
 #undef IQ4_FIN
 template<int M,bool V> void run(Matrix g,const Matrix* u,const ActView* a,float* const* o,int r0,int r1){
     int r=r0;
-    if(u){for(;r<r1;++r){float gg[M],uu[M];pair_row<M,V>(g,*u,r,r,a,gg,uu);
+    if(u){for(;r<r1;++r){float gg[M],uu[M];if constexpr(M==6)pair_row6<V>(g,*u,r,r,a,gg,uu);else pair_row<M,V>(g,*u,r,r,a,gg,uu);
         for(int t=0;t<M;++t)o[t][r]=(gg[t]/(1.f+std::exp(-gg[t])))*uu[t];}}
-    else {for(;r+1<r1;r+=2){float gg[M],uu[M];pair_row<M,V>(g,g,r,r+1,a,gg,uu);
+    else {for(;r+1<r1;r+=2){float gg[M],uu[M];if constexpr(M==6)pair_row6<V>(g,g,r,r+1,a,gg,uu);else pair_row<M,V>(g,g,r,r+1,a,gg,uu);
         for(int t=0;t<M;++t){o[t][r]=gg[t];o[t][r+1]=uu[t];}}
-        if(r<r1){float gg[M];row<M,V>(g,r,a,gg);for(int t=0;t<M;++t)o[t][r]=gg[t];}}
+        if(r<r1){float gg[M];if constexpr(M==6)pair_row6<V,false>(g,g,r,r,a,gg,gg);else row<M,V>(g,r,a,gg);for(int t=0;t<M;++t)o[t][r]=gg[t];}}
 }
 template<bool V> void dispatch(Matrix g,const Matrix* u,const ActView* a,int m,float* const* o,int r0,int r1){
     switch(m){case 1:run<1,V>(g,u,a,o,r0,r1);break;case 2:run<2,V>(g,u,a,o,r0,r1);break;
-    case 3:run<3,V>(g,u,a,o,r0,r1);break;case 4:run<4,V>(g,u,a,o,r0,r1);break;
+    case 3:run<3,V>(g,u,a,o,r0,r1);break;case 4:run<4,V>(g,u,a,o,r0,r1);break;case 6:run<6,V>(g,u,a,o,r0,r1);break;
     
     default:run<4,V>(g,u,a,o,r0,r1);dispatch<V>(g,u,a+4,m-4,o+4,r0,r1);}
 }

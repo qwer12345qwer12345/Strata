@@ -43,6 +43,7 @@
 #include <vector>
 
 namespace strata::kernels::cpu {
+namespace iq4 { struct Job; }
 
 /// One expert evaluation.  `act` is SHARED and read-only across the whole batch - that sharing is the point
 /// of `s2_expert_vnni_q` and it is what saves 480 redundant activation conversions per token.
@@ -248,7 +249,7 @@ public:
     void run_split_multi(ExpertJobMulti* jobs, int n);
     /// Plan v0.3 P6: the same for a native pack's layer (ggml-cpu arithmetic, `nact` activations).
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n,
-                                NativeArithmetic arithmetic = NativeArithmetic::Default);
+                                NativeArithmetic arithmetic = NativeArithmetic::Default, iq4::Job* iqjobs = nullptr);
     static constexpr int kMaxSplitMulti = 96;
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
@@ -364,6 +365,7 @@ private:
     std::vector<SplitBuf> split_;
     // run_split_multi state: mode 3 = gate/up row parts, 4 = down row parts
     ExpertJobMulti* mjobs_ = nullptr;
+    iq4::Job* iq4_jobs_ = nullptr;  ///< optional parallel job sidecars, owned by the dispatch until the pool drains
     int64_t mrows_ = 0;     // rows of the current multi phase across all its experts (n * FF, then n * H)
     int mtasks_ = 1;        // equal row ranges the phase is cut into
     struct SplitBufMulti {
