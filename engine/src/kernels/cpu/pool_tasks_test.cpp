@@ -94,12 +94,26 @@ int main(int argc, char** argv) {
                 jobs[e].out[t] = out.data() + ((size_t) e * cpu::MAXT + t) * cpu::H;
             }
         }
+        const char* ready_env = std::getenv("STRATA_POOL_READY");
+        const bool test_ready = ready_env && std::strcmp(ready_env, "1") == 0;
+        if (test_ready) unset_env("STRATA_POOL_READY");
         { // The default partition is the arithmetic reference; inactive token slots remain zero.
             cpu::ExpertPool baseline(3, false);
             baseline.run_split_multi_native(f, jobs.data(), n);
         }
+        if (test_ready) put_env("STRATA_POOL_READY", "1");
         const auto ref = out;
         for (float v : ref) if (!std::isfinite(v)) return 1;
+        if (test_ready && n == 7) {
+            for (bool host : {false, true}) {
+                cpu::ExpertPool stress(19, false, host, cpu::PoolAffinity::All, 192);
+                for (int rep = 0; rep < 8; ++rep) {
+                    std::fill(out.begin(), out.end(), 0.0f);
+                    stress.run_split_multi_native(f, jobs.data(), n);
+                    if (std::memcmp(ref.data(), out.data(), out.size()*sizeof(float)) != 0) return 1;
+                }
+            }
+        }
         for (bool host : {false, true}) for (int workers : {1, 3})
             for (int tasks : {0, 1, 41, 128, 192, 256, cpu::ExpertPool::kMaxTasks}) {
                 cpu::ExpertPool pool(workers, false, host, cpu::PoolAffinity::All, tasks);

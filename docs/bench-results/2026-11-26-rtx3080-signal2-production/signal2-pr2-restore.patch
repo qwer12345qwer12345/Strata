@@ -1,0 +1,79 @@
+diff --git a/engine/include/strata/core/conversation_buffer.hpp b/engine/include/strata/core/conversation_buffer.hpp
+--- a/engine/include/strata/core/conversation_buffer.hpp
++++ b/engine/include/strata/core/conversation_buffer.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
+ 
+ #include "strata/core/conversation_segment_pool.hpp"
+ #include "strata/core/progress.hpp"
++#include "strata/core/restore_ram_policy.hpp"
+@@ -52,7 +53,21 @@
+ public:
+     // Returns a pointer the caller sees as `n` usable bytes; a 64-byte header in front carries the
+     // allocation's kind for drop_pages()/deallocate().
+-    static uint8_t* allocate(size_t n) {
++    class DirectRestore {
++    public:
++        explicit DirectRestore(bool enable) : previous_(force_anon_) { if (enable) force_anon_ = true; }
++        ~DirectRestore() { force_anon_ = previous_; }
++        DirectRestore(const DirectRestore&) = delete;
++        DirectRestore& operator=(const DirectRestore&) = delete;
++    private:
++        bool previous_;
++    };
++    static uint8_t* allocate(size_t n) {
++        if (force_anon_ && require_file_) return nullptr;
++        if (force_anon_) {
++            uint8_t* p = map_file(n + kHeader, false);
++            return p ? p + kHeader : nullptr;
++        }
+         const size_t total = n + kHeader;
+         if (disk_on()) {
+             if (uint8_t* p = map_file(total, true)) return p + kHeader;
+@@ -102,7 +117,8 @@
+     static constexpr char kMagicFile[8] = {'S', 'B', 'S', 'E', 'G', 'F', '1', '\0'};
+     static constexpr char kMagicAnon[8] = {'S', 'B', 'S', 'E', 'G', 'A', '1', '\0'};
+     static inline std::atomic<bool> failed_{false};
+-    static inline thread_local bool require_file_ = false;
++    static inline thread_local bool require_file_ = false;
++    static inline thread_local bool force_anon_ = false;
+ 
+     static bool init() {
+ #if !defined(__linux__)
+diff --git a/engine/src/core/conversation_file_v2.inc b/engine/src/core/conversation_file_v2.inc
+--- a/engine/src/core/conversation_file_v2.inc
++++ b/engine/src/core/conversation_file_v2.inc
+@@ -1039,10 +1039,22 @@
+                            const std::function<bool(uint64_t, std::string&)>* fits, SessionStatus& st) {
+     (void) id;
+     if (dir.payload_raw != payload) { st.error = SessionError::invalid; error = "session file: payload size disagrees with the directory"; return false; }
+-    const bool stream_kv = fits && limits.stream_kv_to_disk;
++    bool stream_kv = fits && limits.stream_kv_to_disk;
++    bool direct_restore = false;
+     const uint64_t prefetch_bytes = (uint64_t) std::max(0, v2_readahead_depth() - 1) * (kV2BlkMax + 12);
+     // FileSource's aligned I/O buffer plus working/read-ahead block buffers.
+     const uint64_t light = sat_add(sat_add(kV2BlkMax * 2, (uint64_t) 1 << 20), session_read_peak_bytes(prefetch_bytes));
++    const uint64_t reserve = strata::core::restore_mib_floor(std::getenv("STRATA_RESTORE_DIRECT_MIN_FREE_MIB"));
++    if (stream_kv && reserve && limits.admit) {
++        const uint64_t peak = sat_add(session_read_peak_bytes(payload), prefetch_bytes);
++        std::string ignored;
++        if (strata::core::restore_direct_allowed(strata::core::restore_available_bytes(), peak, reserve)
++            && limits.admit(sat_add(peak, reserve), ignored)) {
++            stream_kv = false;
++            direct_restore = true;
++            std::fprintf(stderr, "strata: restore direct RAM path selected\n");
++        }
++    }
+     auto admit = [&](uint64_t amount) {
+         if (!limits.admit) return true;
+         std::string why;
+@@ -1089,7 +1101,8 @@
+         }
+     }
+     st.error = SessionError::invalid;
+-    if (!get_payload_v2(in, counts, parsed, stream_kv, st)) return false;
++    ConversationBufferBacking::DirectRestore direct_backing(direct_restore);
++    if (!get_payload_v2(in, counts, parsed, stream_kv, st)) return false;
+     if (in.left) { st.error = SessionError::invalid; error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }
+     if (in.next_seg != dir.segments.size()) {
+         st.error = SessionError::invalid;

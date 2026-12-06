@@ -9,6 +9,7 @@
 #define STRATA_CONVERSATION_FILE_L2_INC
 #pragma once
 
+#include "strata/platform/explicit_thread_affinity.hpp"
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -295,6 +296,7 @@ private:
         return false;
     }
     void loop() {
+        strata::platform::explicit_thread_affinity("STRATA_L2_WRITER_CPUS", "strata-l2write");
         for (;;) {
             WriterJob job;
             {
