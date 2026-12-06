@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <locale>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -69,23 +71,51 @@ template<class Cache> bool arrow_clusters(const std::vector<int>& p, const std::
     out = std::move(groups);
     return true;
 }
+struct ClusterThresholds {
+    std::array<double,3> up{1.25,1.80,2.60}, down{1.10,1.50,2.20};
+};
+// Six comma-separated values: up0,up1,up2,down0,down1,down2.
+// Invalid input leaves the caller's thresholds unchanged.
+inline bool parse_cluster_thresholds(const std::string& spec, ClusterThresholds& out) {
+    std::istringstream in(spec);
+    in.imbue(std::locale::classic());
+    ClusterThresholds t;
+    for (int i = 0; i < 6; ++i) {
+        double& v = i < 3 ? t.up[i] : t.down[i-3];
+        if (!(in >> v) || !std::isfinite(v) || v < 1.0) return false;
+        if (i != 5) { char comma; if (!(in >> comma) || comma != ',') return false; }
+    }
+    in >> std::ws;
+    if (!in.eof()) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (t.down[i] >= t.up[i]) return false;
+        if (i && (t.up[i] <= t.up[i-1] || t.down[i] <= t.down[i-1])) return false;
+    }
+    out = t;
+    return true;
+}
 struct ClusterGate {
+    ClusterThresholds thresholds;
     int grade = 0, pending = 0, votes = 0, cooldown = 0;
     // Workload bands, each storing a rate per grade. Rates are comparable
     // only within a band. Thresholds are uncalibrated starting points for A/B.
     std::array<std::array<double,4>,12> rate{};
-    static int band(double m, double bytes) {
-        const int mb = m < 1.5 ? 0 : m < 3 ? 1 : m < 6 ? 2 : 3;
-        const int bb = bytes < 4*1048576.0 ? 0 : bytes < 16*1048576.0 ? 1 : 2;
+    int band(double m, double bytes) const {
+        const auto& up = thresholds.up;
+        const int mb = m < up[0] ? 0 : m < up[1] ? 1 : m < up[2] ? 2 : 3;
+        const int bb = bytes < 4*1048576.0 ? 0 : bytes < 8*1048576.0 ? 1 : 2;
         return mb * 3 + bb;
     }
     int choose(double m, double bytes, int maximum, int fixed = -1) {
-        if (fixed >= 0) return grade = std::min(fixed, maximum);
-        const double up[] = {1.5,3.0,6.0}, down[] = {1.25,2.5,5.0};
+        maximum = std::clamp(maximum, 0, 3);
+        if (fixed >= 0) { votes = 0; return grade = std::min(fixed, maximum); }
+        if (grade > maximum) { grade = maximum; votes = 0; }
+        const auto& up = thresholds.up;
+        const auto& down = thresholds.down;
         int target = std::min(grade, maximum);
         while (target < maximum && m >= up[target]) ++target;
         while (target > 0 && m < down[target-1]) --target;
-        target = std::min(target, bytes < 4*1048576.0 ? 0 : bytes < 16*1048576.0 ? 1 : maximum);
+        target = std::min(target, bytes < 4*1048576.0 ? 0 : bytes < 8*1048576.0 ? 1 : maximum);
         if (target < grade && (m <= 1.0 || bytes < 4*1048576.0)) { grade = target; votes = 0; return grade; }
         if (cooldown > 0) { --cooldown; target = std::min(target, grade); }
         const auto& v = rate[band(m,bytes)];
