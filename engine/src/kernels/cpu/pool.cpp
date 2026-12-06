@@ -1574,7 +1574,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
-    if (cluster_on_) strata::platform::name_this_thread("strata-doorbell");
+    if (cluster_on_) { thread_local bool named = false; if (!named) { strata::platform::name_this_thread("strata-doorbell"); named = true; } }
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
