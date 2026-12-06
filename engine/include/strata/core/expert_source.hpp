@@ -693,7 +693,7 @@ struct ExpertDispatch {
     std::vector<uint8_t> in_flight;
     std::vector<uint8_t> fetch_mark;   ///< per expert of the layer: routed in the window
     /// STRATA_ADAPT_FETCH: whether the pool can admit into `layer` now (a window still needs a PCIe share there)
-    bool fetch_can(int64_t layer) const;
+    bool fetch_can(int64_t layer);
     /// per layer: the PCIe share fetched there since the tier's last round (the tier leaves those layers' fetchable
     /// candidates to the admission under STRATA_ADAPT_FETCH=2, and swaps the rest itself)
     std::vector<uint8_t> fetch_avail;

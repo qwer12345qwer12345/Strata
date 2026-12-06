@@ -18,7 +18,7 @@ struct FetchWindowDiag {
     }
     bool enabled = from_env();
     uint64_t epoch = 0;
-    uint64_t admitted = 0, copyback_bytes = 0, copyback_sync_ns = 0;
+    uint64_t admitted = 0, skipped_unsafe_overwrite = 0, copyback_bytes = 0, copyback_sync_ns = 0;
     uint64_t admission_scan_ns = 0, commit_ns = 0;
 
     Stamp start() const { return enabled ? Clock::now() : Stamp{}; }
@@ -28,12 +28,12 @@ struct FetchWindowDiag {
     }
     void finish(std::FILE* output = stderr) {
         if (!enabled) return;
-        std::fprintf(output, "strata fetch: window=%llu fetch_admitted_window=%llu fetch_copyback_bytes=%llu "
+        std::fprintf(output, "strata fetch: window=%llu fetch_admitted_window=%llu fetch_skipped_unsafe_overwrite=%llu fetch_copyback_bytes=%llu "
                              "fetch_copyback_sync_us=%.3f fetch_admission_scan_us=%.3f fetch_commit_us=%.3f\n",
                      (unsigned long long) ++epoch, (unsigned long long) admitted,
-                     (unsigned long long) copyback_bytes, copyback_sync_ns / 1000.0,
+                     (unsigned long long) skipped_unsafe_overwrite, (unsigned long long) copyback_bytes, copyback_sync_ns / 1000.0,
                      admission_scan_ns / 1000.0, commit_ns / 1000.0);
-        admitted = copyback_bytes = copyback_sync_ns = admission_scan_ns = commit_ns = 0;
+        admitted = skipped_unsafe_overwrite = copyback_bytes = copyback_sync_ns = admission_scan_ns = commit_ns = 0;
     }
 };
 

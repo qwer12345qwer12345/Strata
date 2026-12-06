@@ -5234,14 +5234,17 @@ bool FileExpertSource::pcie_layer(int64_t layer) const {
 
 // ================================ THE ADAPTER ================================
 
-bool ExpertDispatch::fetch_can(int64_t layer) const {
+bool ExpertDispatch::fetch_can(int64_t layer) {
     if (!(fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr && plan->pcie_mode == 2 &&
           plan->dst2 != nullptr && peer == nullptr && remote_count == 0 && fs == nullptr && pcie_num > 0 &&
           src != nullptr && src->pcie_layer(layer))) return false;
-    if (fetch_dampener.enabled() && !plan->fetch_overwrite_safe) return false;
+    const auto* file = fetch_resident ? dynamic_cast<const FileExpertSource*>(src) : nullptr;
+    if ((fetch_dampener.enabled() || (file != nullptr && file->inclusive_host())) && !plan->fetch_overwrite_safe) {
+        if (fetch_diag.enabled) ++fetch_diag.skipped_unsafe_overwrite;
+        return false;
+    }
     if (!fetch_resident) return true;
-    const auto* file = dynamic_cast<const FileExpertSource*>(src);
-    if (file != nullptr && file->inclusive_host()) return plan->fetch_overwrite_safe;
+    if (file != nullptr && file->inclusive_host()) return true;
     return file != nullptr && file->complement_ready() && plan->fetch_copyback != nullptr &&
            file->exchange_capacity() > (int64_t) fetch_exchanges.size() &&
            (!file->exchanges_pending() || fetch_exchange_active);
