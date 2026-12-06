@@ -14,6 +14,10 @@
 #include "strata/kernels/cpu/row_prefetch.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
+#if defined(STRATA_CPU_IQ4)
+#include "strata/kernels/cpu/iq4_runtime.hpp"
+#include "iq4_tq_adapter.hpp"
+#endif
 
 // The weight types' dot products, the activation quantizers and the row geometry: the Strata quant layer (STRATA_OWN_CPU_QUANT, the default build, no
 // ggml-cpu in the pool) or, as before, ggml-cpu's type traits (pool_quant.hpp).
@@ -535,6 +539,66 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     if (q8k_avx1(f.d_act)) { q8k_quant_avx1(h, dst, f.n_ff); return; }
     traits(f.d_act).from_float(h, dst, f.n_ff);
 }
+
+#if defined(STRATA_CPU_IQ4)
+// Keep the old AVX-512 VNNI predicate unchanged. The VEX CPU tier has its
+// own CPUID/XCR0 check and also respects the engine's existing ISA caps.
+iq4::Isa native_iq4_isa() noexcept {
+    static const iq4::Isa isa = [] {
+        if (!tq_kernels_enabled() || tq_isa() == TqIsa::scalar || !cpu_avx2_ok() ||
+            !iq4::supported(iq4::Isa::avx2)) return iq4::Isa::unavailable;
+        const char* cap = std::getenv("STRATA_TQ_ISA");
+        if (cpu_avxvnni_ok() && iq4::supported(iq4::Isa::avxvnni) &&
+            !(cap && std::strcmp(cap, "avx2") == 0)) return iq4::Isa::avxvnni;
+        return iq4::Isa::avx2;
+    }();
+    return isa;
+}
+bool native_iq4_eligible(const NativeFmt& f) noexcept {
+    const auto tqk = [](int type) { return type == 145 || type == 146; };
+    return tqk(f.gu_type) && tqk(f.d_type) && f.gu_act == kTQ8_0 && f.d_act == kTQ8_0 &&
+        f.had_gu && f.had_d && f.had_block > 0 && !f.tail_off &&
+        f.n_embd > 0 && f.n_embd <= kTqMaxN && f.n_embd % 128 == 0 &&
+        f.n_ff > 0 && f.n_ff <= kTqMaxN && f.n_ff % 128 == 0 &&
+        f.gu_row == size_t(f.n_embd / 128) * tq_block_bytes(f.gu_type) &&
+        f.d_row == size_t(f.n_ff / 128) * tq_block_bytes(f.d_type) &&
+        native_iq4_isa() != iq4::Isa::unavailable;
+}
+void native_iq4_admit(iq4::Cache& cache, uint64_t key, const NativeFmt& f, const uint8_t* blob) {
+    if (!blob || !native_iq4_eligible(f)) return;
+    // For zero-copy GGUF roles, NativeFmt offsets are modular address
+    // differences, not necessarily offsets within one C++ allocation.
+    struct Input { const NativeFmt& f; const uint8_t* role[3]; };
+    Input in{f, {blob, reinterpret_cast<const uint8_t*>(uintptr_t(blob) + f.up_off),
+                      reinterpret_cast<const uint8_t*>(uintptr_t(blob) + f.down_off)}};
+    const iq4::Shape shapes[3] = {{int(f.n_embd), int(f.n_ff)}, {int(f.n_embd), int(f.n_ff)},
+                                  {int(f.n_ff), int(f.n_embd)}};
+    auto build = [](void* ctx, int role, iq4::Block* q, uint16_t* sc, iq4::Shape sh) {
+        const auto& src = *static_cast<const Input*>(ctx);
+        return iq4::repack_tq(role == 2 ? src.f.d_type : src.f.gu_type, src.role[role],
+                             role == 2 ? src.f.d_row : src.f.gu_row, sh, q, sc);
+    };
+    // Synchronous lazy admission while the original blob is valid. The
+    // threshold-reaching job still computes native TQ; next CPU hit uses IQ4.
+    (void)cache.acquire(key, shapes, build, &in);
+}
+void native_quant_act_iq4(const NativeFmt& f, const float* x, void* dst, iq4::Activation& a) {
+    native_quant_act(f, x, dst);
+    a.load(dst);  // actual rotated Q8_0 bytes; one scan for all gate/up experts
+}
+void native_quant_h_iq4(const NativeFmt& f, const float* h, void* dst, iq4::Job& job, int token) {
+    native_quant_h(f, h, dst);
+    job.load_down(token, dst);  // each expert has its own SwiGLU intermediate
+}
+void native_iq4_gu_rows(const iq4::Job& job, int nt, float* const* ff, int r0, int r1) {
+    // Selection is fixed before publication. Invalid sidecars are a caller
+    // bug: falling back mid-expert would mix different weight representations.
+    if (!job.gate_up(nt, ff, r0, r1)) std::abort();
+}
+void native_iq4_down_rows(const iq4::Job& job, int nt, float* const* out, int r0, int r1) {
+    if (!job.down_rows(nt, out, r0, r1)) std::abort();
+}
+#endif
 
 int native_gu_mt_min(int gu_type) {
     // #152: from how many tokens the multi-token kernels run (ggml's vec_dot below that).  The default 2 is the

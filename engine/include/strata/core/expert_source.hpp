@@ -47,6 +47,7 @@
 
 namespace strata::kernels::cpu {
 struct ExpertLayout;
+namespace iq4 { class Cache; }
 }
 
 namespace strata::core {
@@ -201,6 +202,10 @@ int64_t append_stage_lend_regions(int64_t n_layers, int64_t n_expert, const std:
 class ExpertSource {
 public:
     virtual ~ExpertSource() = default;
+
+    // Lazy CPU-only repack cache, scoped to this immutable model source.
+    // Empty by default; close/open resets it before another model can reuse IDs.
+    std::shared_ptr<strata::kernels::cpu::iq4::Cache> iq4_cache;
 
     /// The expert-layout blob for `(layer, expert)`, or nullptr if it cannot be produced.
     ///

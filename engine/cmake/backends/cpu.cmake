@@ -266,6 +266,15 @@ macro(strata_cpu_native_experts)
   # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
+  # Linux x86-64 GNU/Clang: baseline TUs; only target-attributed functions
+  # contain AVX2/FMA/F16C or the explicit VEX AVX-VNNI inline assembly.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND STRATA_CPU_X86 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/vnni_iq4.cpp src/kernels/cpu/iq4_cache.cpp)
+    target_compile_definitions(strata_kernels_cpu PUBLIC STRATA_CPU_IQ4=1)
+    set_source_files_properties(src/kernels/cpu/vnni_iq4.cpp src/kernels/cpu/iq4_cache.cpp
+      PROPERTIES COMPILE_OPTIONS "-march=x86-64;-mtune=generic")
+    set(STRATA_CPU_IQ4_BUILT ON)
+  endif()
   if(STRATA_CPU_X86)
     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
                                              src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp
@@ -487,6 +496,20 @@ if(STRATA_BUILD_TESTS)
     set_tests_properties(native_hadamard_test PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     # the CPU trellis kernels (tq_cpu.hpp): AVX2 / AVX-512 vs the scalar kernel bit for bit, vs ggml-cpu's vec_dot
     # and to_float, plain and with the Hadamard rotation; `tq_cpu_parity --bench` is the micro-benchmark
+    if(STRATA_CPU_IQ4_BUILT)
+      foreach(_iq4_test iq4_test iq4_cache_test iq4_runtime_test iq4_native_bench)
+        add_executable(${_iq4_test} src/kernels/cpu/${_iq4_test}.cpp)
+        target_link_libraries(${_iq4_test} PRIVATE strata_kernels_cpu)
+        target_compile_features(${_iq4_test} PRIVATE cxx_std_17)
+        target_compile_options(${_iq4_test} PRIVATE -Wall -Wextra -Werror)
+      endforeach()
+      add_test(NAME iq4_test COMMAND iq4_test)
+      add_test(NAME iq4_cache_test COMMAND iq4_cache_test)
+      add_test(NAME iq4_runtime_test COMMAND iq4_runtime_test)
+      add_test(NAME iq4_native_tqk6 COMMAND iq4_native_bench 0 145)
+      add_test(NAME iq4_native_tqk7 COMMAND iq4_native_bench 0 146)
+      set_tests_properties(iq4_test iq4_cache_test iq4_runtime_test iq4_native_tqk6 iq4_native_tqk7 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
     add_executable(tq_cpu_parity src/kernels/cpu/tq_cpu_parity.cpp)
     target_link_libraries(tq_cpu_parity PRIVATE strata_kernels_cpu)
     add_test(NAME tq_cpu_parity COMMAND tq_cpu_parity)

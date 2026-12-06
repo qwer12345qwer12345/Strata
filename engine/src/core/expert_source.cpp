@@ -23,6 +23,9 @@
 #include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#if defined(STRATA_CPU_IQ4)
+#include "strata/kernels/cpu/iq4_runtime.hpp"
+#endif
 
 #include <cuda_runtime.h>
 #ifndef _WIN32
@@ -1670,6 +1673,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
 }
 
 void FileExpertSource::close() {
+    iq4_cache.reset();
     prefetch_end();
     ram_stop();
     io_stop();
@@ -5324,6 +5328,29 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) strata::kernels::kWindowMaxT);
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
+    iq4::Job* iqjobs = nullptr;
+#if defined(STRATA_CPU_IQ4)
+    static const size_t iq4_budget = iq4::Cache::env_budget();
+    iq4::Cache* iqcache = nullptr;
+    // One cache per source generation, not per verifier or temporary blob.
+    const bool iq4_geometry = iq4_budget && native && d.n_expert > 0 && lay.n_expert == d.n_expert &&
+        d.layers >= 0 && size_t(d.layers) < lay.fmt.size() &&
+        lay.fmt.size() <= SIZE_MAX / size_t(d.n_expert);
+    if (iq4_budget && iq4_geometry && native_iq4_eligible(lay.fmt[size_t(d.layers)])) {
+        if (!d.src->iq4_cache) {
+            static const unsigned iq4_min_hits = iq4::Cache::env_min_hits();
+            try { d.src->iq4_cache = std::make_shared<iq4::Cache>(iq4_budget,
+                        lay.fmt.size() * size_t(d.n_expert), iq4_min_hits); }
+            catch (...) {}  // optional tier: allocation failure leaves native dispatch
+        }
+        if (d.src->iq4_cache && d.src->iq4_cache->enabled()) iqcache = d.src->iq4_cache.get();
+    }
+    // The host residency table also includes promotions made outside Fetch 2.
+    // Retire all resident entries of this layer, even those not routed now.
+    const uint64_t iq4_first = iq4_geometry ? uint64_t(d.layers) * uint64_t(d.n_expert) : 0;
+    if (iqcache && d.host_res)
+        iqcache->retire_resident(iq4_first, d.host_res + size_t(iq4_first), size_t(d.n_expert));
+#endif
     if (native && d.nact_multi.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
         d.nact_multi.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
@@ -5590,6 +5617,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                                                           : (size_t) a.slot * (size_t) d.cache_blob));
                 d.res_mut[src] = -1;   // kNotResident; the RAM ownership exchange commits after the graph finishes
                 d.res_mut[dst] = a.slot;
+#if defined(STRATA_CPU_IQ4)
+                if (d.src->iq4_cache) d.src->iq4_cache->retire(uint64_t(dst));
+#endif
                 ++d.fetch_admitted;
                 d.res_dirty = true;
                 d.res_dirty_idx.push_back((int32_t) src);
@@ -5665,6 +5695,66 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (!published) ++d.stale_x;
     }
     const auto c1 = std::chrono::steady_clock::now();
+#if defined(STRATA_CPU_IQ4)
+    // This object's lifetime covers all ready/landed cold batches, including
+    // dependency mode and NUMA row slicing. No sidecar storage when disabled.
+    struct Iq4Layer {
+        std::vector<iq4::Activation> gu, down;
+        std::vector<iq4::Job> jobs;
+        std::vector<iq4::Cache::Lease> leases;
+        std::vector<uint8_t> seen, gate_ready;
+    };
+    static_assert(MAXT <= iq4::kTokens);
+    std::unique_ptr<Iq4Layer> iq4_layer;
+    if (iqcache && any_cpu) {
+        try {
+            iq4_layer = std::make_unique<Iq4Layer>();
+            auto& q = *iq4_layer;
+            q.gu.resize(size_t(n_tok)); q.down.resize(size_t(n)); q.jobs.resize(size_t(n));
+            q.leases.resize(size_t(d.n_expert)); q.seen.resize(size_t(d.n_expert));
+            q.gate_ready.resize(size_t(n_tok));
+            // Look up exactly once per distinct CPU-routed expert. No count
+            // for VRAM/PCIe/helper or skipped entries.
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t e = ids[i];
+                if (e < 0 || e >= d.n_expert) continue;
+                if (kind[i] == 0 || kind[i] == 2 ||
+                    (d.host_res && d.host_res[size_t(iq4_first) + size_t(e)] >= 0)) {
+                    iqcache->retire(iq4_first + uint64_t(e));
+                    q.seen[size_t(e)] = 2;  // do not admit an expert resident on a GPU
+                }
+            }
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t e = ids[i];
+                if (e < 0 || e >= d.n_expert) continue;
+                if (kind[i] == -1 && !q.seen[size_t(e)]) {
+                    q.seen[size_t(e)] = 1;
+                    q.leases[size_t(e)] = iqcache->lookup(iq4_first + uint64_t(e));
+                }
+            }
+            const NativeFmt& f = lay.fmt[size_t(d.layers)];
+            // Reserve all Down buffers before skipping any original reads.
+            // A failure for one token makes the entire expert native.
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t e = ids[i];
+                if (kind[i] == -1 && e >= 0 && e < d.n_expert && q.leases[size_t(e)] &&
+                    !q.down[size_t(i)].allocate(int(f.n_ff))) q.leases[size_t(e)].reset();
+            }
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t e = ids[i];
+                if (kind[i] == -1 && e >= 0 && e < d.n_expert && q.leases[size_t(e)])
+                    q.gate_ready[size_t(i / k)] = 1;
+            }
+            for (int64_t t = 0; t < n_tok; ++t)
+                if (q.gate_ready[size_t(t)] && !q.gu[size_t(t)].allocate(int(f.n_embd))) {
+                    for (auto& l : q.leases) l.reset();
+                    std::fill(q.gate_ready.begin(), q.gate_ready.end(), uint8_t(0));
+                    break;
+                }
+            iqjobs = q.jobs.data();
+        } catch (...) { iq4_layer.reset(); } // fall back before publishing jobs
+    }
+#endif
     if (any_cpu) {
         // #578 --remote-expert-opt: a token whose experts all run on a GPU (CUDA0 or a helper) needs no CPU activation
         const bool ep = d.remote_count > 0 && d.remote[0]->optimized_decode();
@@ -5672,6 +5762,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (ep && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
             if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
                 act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+#if defined(STRATA_CPU_IQ4)
+            else if (iq4_layer && iq4_layer->gate_ready[size_t(t)])
+                native_quant_act_iq4(lay.fmt[size_t(d.layers)], x_f + size_t(t) * H,
+                    d.nact_multi.data() + size_t(t) * kNativeActBytes, iq4_layer->gu[size_t(t)]);
+#endif
             else if (native)
                 native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
             else
@@ -5692,9 +5787,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (any_cpu) {   // CS-T: the experts the CPU computes, fetched together (the GGUF in place reads them on several threads)
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (kind[i] == -1 && ids[i] >= 0 && ids[i] < d.n_expert &&
+#if defined(STRATA_CPU_IQ4)
+                !(iq4_layer && iq4_layer->leases[size_t(ids[i])]) &&
+#endif
                 std::find(miss.begin(), miss.end(), (int64_t) ids[i]) == miss.end())
                 miss.push_back(ids[i]);
-        if (d.cold_mode == 0) {
+        if (miss.empty()) { /* all CPU experts already have immutable leases */ }
+        else if (d.cold_mode == 0) {
             d.src->prefetch(d.layers, miss.data(), (int64_t) miss.size());
         } else {
             mstate.assign(miss.size(), 0);
@@ -5760,9 +5859,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int16_t& jo = d.job_of[(size_t) e];
             if (jo < 0) {
                 const uint8_t* zp[3] = {nullptr, nullptr, nullptr};
-                const bool zc = d.cold_mode >= 3 && native && d.src->zc_roles(d.layers, e, zp);
-                const uint8_t* b = zc ? zp[0] : d.src->blob(d.layers, e);
-                if (b == nullptr) {
+                bool iq4_hit = false;
+#if defined(STRATA_CPU_IQ4)
+                iq4_hit = iq4_layer && bool(iq4_layer->leases[size_t(e)]);
+#endif
+                const bool zc = !iq4_hit && d.cold_mode >= 3 && native && d.src->zc_roles(d.layers, e, zp);
+                const uint8_t* b = iq4_hit ? nullptr : zc ? zp[0] : d.src->blob(d.layers, e);
+                if (!iq4_hit && b == nullptr) {
                     d.failed = true;
                     d.fail = "the expert source could not produce a blob";
                     d.fail_layer = d.layers;
@@ -5784,6 +5887,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     nj.fmt = &f;
                     ++d.cold_zc;
                 }
+#if defined(STRATA_CPU_IQ4)
+                if (iq4_layer) {
+                    auto& qj = iqjobs[size_t(jo)];
+                    qj = iq4::Job{};
+                    if (iq4_hit) {
+                        qj.lease = iq4_layer->leases[size_t(e)];
+                        qj.isa = native_iq4_isa();
+                    } else if (iq4_layer->seen[size_t(e)] == 1) {
+                        const NativeFmt& f = nj.fmt ? *nj.fmt : lay.fmt[size_t(d.layers)];
+                        native_iq4_admit(*iqcache, iq4_first + uint64_t(e), f, b);
+                    }
+                }
+#endif
             }
             if (d.jobs_multi[(size_t) jo].nt == MAXT) {
                 // a window of 9..16 rows routes more than MAXT tokens to this expert: the kernels and the pool's scratch
@@ -5795,11 +5911,25 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 nj.blob = d.jobs_multi[(size_t) prev].blob;
                 nj.fmt = d.jobs_multi[(size_t) prev].fmt;
                 nj.nt = 0;
+#if defined(STRATA_CPU_IQ4)
+                if (iqjobs) {
+                    iqjobs[size_t(jo)] = iq4::Job{};
+                    iqjobs[size_t(jo)].lease = iqjobs[size_t(prev)].lease;
+                    iqjobs[size_t(jo)].isa = iqjobs[size_t(prev)].isa;
+                }
+#endif
             }
             ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
             jb.act[jb.nt] = &d.act_multi[(size_t) t];
             jb.nact[jb.nt] = native ? d.nact_multi.data() + (size_t) t * kNativeActBytes : nullptr;
             jb.out[jb.nt] = row;
+#if defined(STRATA_CPU_IQ4)
+            if (iqjobs && iqjobs[size_t(jo)].lease) {
+                auto& qj = iqjobs[size_t(jo)];
+                qj.gu[jb.nt] = iq4_layer->gu[size_t(t)].view();
+                qj.down[jb.nt] = &iq4_layer->down[size_t(i)];
+            }
+#endif
             ++jb.nt;
             ++d.multi_entries;
         }
@@ -5808,7 +5938,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     {
         const auto b0 = std::chrono::steady_clock::now();
         if (njobs > 0) {
-            if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
+            if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic, iqjobs);
             else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
             ++d.cold_batches;
         }
@@ -5819,7 +5949,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         else d.ms_cold_cc += bm;
         if (first_pass) d.cold_ready += njobs;
         // the computed ones' job slots are free again (an expert is in one batch only)
-        for (int jx = 0; jx < njobs; ++jx) d.jobs_multi[(size_t) jx].nt = 0;
+        for (int jx = 0; jx < njobs; ++jx) {
+            d.jobs_multi[(size_t) jx].nt = 0;
+#if defined(STRATA_CPU_IQ4)
+            if (iqjobs) iqjobs[size_t(jx)] = iq4::Job{};
+#endif
+        }
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.job_of[(size_t) ids[i]] = -1;
         if (!first_pass) for (uint8_t& s : mstate) if (s == 2) s = 3;
@@ -5853,7 +5988,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.plan != nullptr) d.plan->cpu_jobs = njobs;
     pt("run", njobs);
     if (njobs > 0 && npend == 0) {
-        if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
+        if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic, iqjobs);
         else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
     }
     if (d.remote_count > 0) {
@@ -6865,6 +7000,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 }
 
 void ArenaExpertSource::close() {
+    iq4_cache.reset();
 #if !defined(_WIN32)
     if (map_ != nullptr) munmap(map_, (size_t) map_bytes_);
 #endif
