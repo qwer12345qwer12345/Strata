@@ -14749,19 +14749,25 @@ int main(int argc, char** argv) {
             }
         };
         auto finish_fetch_exchanges = [&](std::string& e) -> bool {
+            auto& diag = drive.d.fetch_diag;
             if (drive.d.fetch_exchanges.empty()) {
                 drive.d.fetch_exchange_active = false;
+                diag.finish();
                 return true;
             }
             const int64_t expected = (int64_t) drive.d.fetch_exchanges.size();
+            const auto commit_start = diag.start();
             const int64_t committed = src.commit_exchanges();
+            diag.elapsed(diag.commit_ns, commit_start);
             if (committed != expected) {
+                diag.finish();
                 e = "resident ADAPT_FETCH could not commit the RAM complement ownership exchange";
                 return false;
             }
             for (const auto& x : drive.d.fetch_exchanges) srcp->release(x.layer, x.in);
             drive.d.fetch_exchanges.clear();
             drive.d.fetch_exchange_active = false;
+            diag.finish();
             return true;
         };
         // Where the tier does not wait for its copies (STRATA_ADAPT_NOWAIT=1, STRATA_ADAPT_LAG > 1), its evictions reach
@@ -24467,19 +24473,25 @@ int main(int argc, char** argv) {
             }
         };
         auto finish_fetch_exchanges = [&](std::string& e) -> bool {
+            auto& diag = drive.d.fetch_diag;
             if (drive.d.fetch_exchanges.empty()) {
                 drive.d.fetch_exchange_active = false;
+                diag.finish();
                 return true;
             }
             const int64_t expected = (int64_t) drive.d.fetch_exchanges.size();
+            const auto commit_start = diag.start();
             const int64_t committed = src.commit_exchanges();
+            diag.elapsed(diag.commit_ns, commit_start);
             if (committed != expected) {
+                diag.finish();
                 e = "resident ADAPT_FETCH could not commit the RAM complement ownership exchange";
                 return false;
             }
             for (const auto& x : drive.d.fetch_exchanges) srcp->release(x.layer, x.in);
             drive.d.fetch_exchanges.clear();
             drive.d.fetch_exchange_active = false;
+            diag.finish();
             return true;
         };
         // Plan v0.3 P6: the VRAM tier follows the conversation.  Candidates are missing experts routed at least

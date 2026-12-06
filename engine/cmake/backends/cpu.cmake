@@ -54,6 +54,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(adapt_fetch_default_test src/core/adapt_fetch_default_test.cpp src/core/nv_defaults.cpp)   # STRATA_ADAPT_FETCH=2 for a 12.x card of 16 GiB or less: the rule, the off switches, the user's value
   target_include_directories(adapt_fetch_default_test PRIVATE include)
   add_test(NAME adapt_fetch_default_test COMMAND adapt_fetch_default_test)
+  add_executable(fetch_window_diag_test tests/core/fetch_window_diag_test.cpp)
+  target_include_directories(fetch_window_diag_test PRIVATE include)
+  add_test(NAME fetch_window_diag_test COMMAND fetch_window_diag_test)
   add_executable(kva_test src/prefill/kva_test.cpp)   # KVA: the switch, the automatic tail, the reasons a read is turned away
   target_include_directories(kva_test PRIVATE include)
   add_test(NAME kva_test COMMAND kva_test)

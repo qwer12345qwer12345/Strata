@@ -5434,6 +5434,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         bool pick[kMaxWindowEntries];
         if (fetch_on) {
+            const auto scan_start = d.fetch_diag.start();
             int mq[kMaxWindowEntries], nm = 0;
             for (int q = 0; q < nd; ++q) {
                 pick[q] = false;
@@ -5445,6 +5446,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
             for (int j = 0; j < m && j < nm; ++j) pick[mq[j]] = true;
+            d.fetch_diag.elapsed(d.fetch_diag.admission_scan_ns, scan_start);
         }
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
@@ -5515,6 +5517,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (fetch_on && fetches > 0 && !d.fetch_resident && (size_t) d.layers < d.fetch_avail.size())
             d.fetch_avail[(size_t) d.layers] = 1;
         if (fetch_on && fetches > 0) {
+            const auto scan_start = d.fetch_diag.start();
             // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert
             // of the layer that the window does not route (its slot is read by nothing until the next window)
             const size_t lb = (size_t) d.layers * (size_t) d.n_expert;
@@ -5556,6 +5559,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     continue;
                 ++na;
             }
+            d.fetch_diag.elapsed(d.fetch_diag.admission_scan_ns, scan_start);
             if (d.fetch_resident && na > 0) {
                 const uint8_t* copy_src[64];
                 uint8_t* copy_dst[64];
@@ -5571,7 +5575,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     copy_out[j] = a.out;
                     copy_q[j] = a.exchange_q;
                 }
-                if (P.fetch_copyback == nullptr || !P.fetch_copyback(P.ctx, copy_src, copy_dst, na, (size_t) bb)) {
+                if (d.fetch_diag.enabled) P.fetch_diag = &d.fetch_diag;
+                const bool preserved = P.fetch_copyback != nullptr && P.fetch_copyback(P.ctx, copy_src, copy_dst, na, (size_t) bb);
+                if (d.fetch_diag.enabled) P.fetch_diag = nullptr;
+                if (!preserved) {
                     std::fprintf(stderr, "strata: resident ADAPT_FETCH could not preserve evicted experts; using the PCIe staging path\n");
                     na = 0;
                 } else if (!resident_file->stage_exchanges(copy_layers, copy_in, copy_out, copy_q, (size_t) na)) {
@@ -5591,6 +5598,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.res_mut[src] = -1;   // kNotResident; the RAM ownership exchange commits after the graph finishes
                 d.res_mut[dst] = a.slot;
                 ++d.fetch_admitted;
+                if (d.fetch_diag.enabled) ++d.fetch_diag.admitted;
                 d.res_dirty = true;
                 d.res_dirty_idx.push_back((int32_t) src);
                 d.res_dirty_idx.push_back((int32_t) dst);

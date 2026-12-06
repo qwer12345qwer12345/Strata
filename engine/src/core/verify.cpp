@@ -4186,16 +4186,25 @@ bool Verifier::fetch_copyback(void* ctx, const uint8_t* const* src, uint8_t* con
     Verifier* v = (Verifier*) ctx;
     if (n <= 0) return true;
     const OnDevice on_device(v->device_);
+    FetchWindowDiag* diag = v->sink_.fetch_diag;
+    auto sync = [&]() {
+        if (diag == nullptr) return cudaStreamSynchronize(v->copy_);
+        const auto start = diag->start();
+        const cudaError_t result = cudaStreamSynchronize(v->copy_);
+        diag->elapsed(diag->copyback_sync_ns, start);
+        return result;
+    };
     for (int i = 0; i < n; ++i) {
         if (src[i] == nullptr || dst[i] == nullptr ||
             cudaMemcpyAsync(dst[i], src[i], bytes, cudaMemcpyDeviceToHost, v->copy_) != cudaSuccess) {
             (void) cudaGetLastError();
             // Earlier entries may already be in flight.  Do not let a later fetch reuse their buffers.
-            (void) cudaStreamSynchronize(v->copy_);
+            (void) sync();
             return false;
         }
+        if (diag != nullptr) diag->copyback_bytes += bytes;
     }
-    return cudaStreamSynchronize(v->copy_) == cudaSuccess;
+    return sync() == cudaSuccess;
 }
 
 void Verifier::publish_plan(void* ctx) {
