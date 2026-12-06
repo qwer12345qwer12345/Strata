@@ -42,14 +42,18 @@ inline uint8_t fuzzy_piece_kind(std::string_view piece) {
         if(!han || (more==3&&cp<0x10000) || !((cp>=0x3400&&cp<=0x4dbf)||(cp>=0x4e00&&cp<=0x9fff)||
                       (cp>=0x20000&&cp<=0x2ebef)||(cp>=0x30000&&cp<=0x323af))) {han=false;break;}
     }
-    if(han) return 2;
+    if(han) {
+        constexpr std::array<std::string_view,6> logical={"不","非","无","未","没","否"};
+        for(const auto word:logical) if(piece==word) return 0;
+        return 2;
+    }
     std::string word;
     for(unsigned char c:piece) {
         if(c>='A'&&c<='Z') c=static_cast<unsigned char>(c-'A'+'a');
         if(c<'a'||c>'z') return false;
         word.push_back(static_cast<char>(c));
     }
-    constexpr std::string_view keywords=" if else elif for while do switch case default break continue return yield def class struct enum union typedef using namespace template typename public private protected static const constexpr consteval volatile mutable auto int float double char bool void long short signed unsigned true false null nullptr none import from as try catch except finally throw raise with async await match lambda pass in is not and or new delete operator sizeof typeof let var function export extends implements interface package module require include define endif ifdef ifndef elif pragma assert goto super self this select insert update drop where join on create table begin end then declare grant revoke commit rollback print fn mut pub impl trait unsafe move ref loop dyn crate use mod extern type guard defer protocol extension nil var val fun object when out override final sealed open internal global nonlocal del except synchronized transient native strictfp abstract instanceof throws boolean byte record number string of ";
+    constexpr std::string_view keywords=" if else elif for while do switch case default break continue return yield def class struct enum union typedef using namespace template typename public private protected static const constexpr consteval volatile mutable auto int float double char bool void long short signed unsigned true false null nullptr none import from as try catch except finally throw raise with async await match lambda pass in is not no never and or new delete operator sizeof typeof let var function export extends implements interface package module require include define endif ifdef ifndef elif pragma assert goto super self this select insert update drop where join on create table begin end then declare grant revoke commit rollback print fn mut pub impl trait unsafe move ref loop dyn crate use mod extern type guard defer protocol extension nil var val fun object when out override final sealed open internal global nonlocal del except synchronized transient native strictfp abstract instanceof throws boolean byte record number string of ";
     return keywords.find(" "+word+" ")==std::string_view::npos ? 1 : 0;
 }
 class FuzzyGuard {
@@ -63,7 +67,7 @@ public:
         if(!path||!*path||vocab==0||vocab>0xffffffffu) return false;
         std::FILE* f=std::fopen(path,"rb"); if(!f) return false;
         std::array<uint8_t,44> h{};
-        bool ok=std::fread(h.data(),1,h.size(),f)==h.size()&&std::memcmp(h.data(),"STFUZ001",8)==0;
+        bool ok=std::fread(h.data(),1,h.size(),f)==h.size()&&std::memcmp(h.data(),"STFUZ002",8)==0;
         uint32_t n=0; for(unsigned i=0;i<4;++i)n|=uint32_t(h[8+i])<<(8*i);
         bool nonzero=false; for(size_t i=12;i<h.size();++i) nonzero=nonzero||h[i]!=0;
         ok=ok&&n==vocab&&nonzero;

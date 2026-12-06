@@ -11,6 +11,7 @@
 namespace strata::spec {
 struct AdaptiveConfig {
     bool enabled = false;
+    bool sync_timing = false; // diagnostic only: fence the commit before timing the round
     int history = 64, cooldown = 12, explore_every = 24, probe_rounds = 4;
     double hysteresis = .08, low_accept = .30, cold_bytes_per_token = 32.0 * 1024 * 1024;
 };
@@ -18,6 +19,7 @@ inline AdaptiveConfig adaptive_config_from_env() {
     using namespace experiment_env;
     AdaptiveConfig c; c.enabled=on("STRATA_ADAPT_SPEC");
     if(!c.enabled) return c;
+    c.sync_timing=on("STRATA_ADAPT_SPEC_SYNC_TIMING");
     c.history=integer("STRATA_ADAPT_SPEC_HISTORY",64,32,512);
     c.cooldown=integer("STRATA_ADAPT_SPEC_COOLDOWN",12,1,1024);
     c.explore_every=integer("STRATA_ADAPT_SPEC_EXPLORE_EVERY",24,1,1024);

@@ -23099,7 +23099,7 @@ int main(int argc, char** argv) {
                 if (gated_proposal && !eos && !initial_round && timed_round)   // after the next draft: its counters too
                     source_policy.defer_cost(std::max<int64_t>(p + T - 1, p + a + 1 + S_mtp), T,
                                              std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
-                if (spec_ex.cfg.enabled && timed_round && !ver.wait_commit(err)) {
+                if (spec_ex.cfg.enabled && spec_ex.cfg.sync_timing && timed_round && !ver.wait_commit(err)) {
                     std::printf("ERR %s\n", err.c_str()); return 1;
                 }
                 if (spec_ex.on && timed_round && !merged)
@@ -25140,7 +25140,7 @@ int main(int argc, char** argv) {
             }
             if (eos) {
                 if (adapt_thr.joinable()) adapt_thr.join();
-                if (spec_ex.cfg.enabled && timed_round && !ver.wait_commit(err)) {
+                if (spec_ex.cfg.enabled && spec_ex.cfg.sync_timing && timed_round && !ver.wait_commit(err)) {
                     std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1;
                 }
                 const double last_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -25160,7 +25160,7 @@ int main(int argc, char** argv) {
             }
             x = outv[(size_t) a];
             p += a + 1;
-            if (spec_ex.cfg.enabled && timed_round && !ver.wait_commit(err)) {
+            if (spec_ex.cfg.enabled && spec_ex.cfg.sync_timing && timed_round && !ver.wait_commit(err)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1;
             }
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

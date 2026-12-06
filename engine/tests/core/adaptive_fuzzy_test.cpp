@@ -11,6 +11,9 @@ static AdaptiveRound round(int k,int accepted,double ms,uint64_t bytes=0) {
     r.ms=ms;r.miss_bytes=bytes;r.misses=bytes?100:0;r.expert_entries=100;r.expert_union=50;r.pure_neural=r.complete=true;return r;
 }
 int main(){
+    assert(!AdaptiveConfig{}.sync_timing);
+    assert(adaptive_config_from_env().sync_timing ==
+           (experiment_env::on("STRATA_ADAPT_SPEC") && experiment_env::on("STRATA_ADAPT_SPEC_SYNC_TIMING")));
     AdaptiveConfig c;c.enabled=true;c.explore_every=8;c.cooldown=5;c.probe_rounds=4;
     AdaptiveWindow a(c,6);for(int i=0;i<80;++i){int k=a.width(6);a.observe(round(k,k-1,10));}assert(a.width(6)==6);assert(a.stats(6).tps==600);assert(a.stats(6).reuse==.5);
     for(int i=0;i<8;++i){int k=a.width(6);a.observe(round(k,0,80,256ull<<20));}assert(a.width(6)==2);
@@ -24,6 +27,16 @@ int main(){
     assert(g.safe(14)&&!g.safe(14,false));
     for(const auto* p:{"（","）","【","】","｛","｝","；","：","中文1","中文\n","中文＋","１２"}) assert(!fuzzy_piece_kind(p));
     assert(!fuzzy_piece_kind("\xF0\x84\xB8\x80")); // overlong UTF-8 for U+4e00
+    for(const auto* p:{"不","非","无","未","没","否"," 不"," 否","not","no","never","true","false","null","none","nil"," NO","Never","TRUE"})
+        assert(!fuzzy_piece_kind(p));
+    FuzzyGuard logic({"不","世界","never","hello","no","FALSE"});
+    FuzzyConfig logic_cfg; logic_cfg.enabled=true;
+    const float logic_logits[]={.9f,1,.8f,.7f,.6f,.5f};
+    assert(judge(logic_cfg,logic,0,1,logic_logits,6)==Verdict::reject);
+    assert(judge(logic_cfg,logic,2,1,logic_logits,6)==Verdict::reject);
+    const float protected_target_logits[]={1,.9f,.8f,.7f,.6f,.5f};
+    assert(judge(logic_cfg,logic,1,0,protected_target_logits,6)==Verdict::reject);
+    assert(judge(logic_cfg,logic,0,0,nullptr,0)==Verdict::exact);
     FuzzyGuard chinese({"中文","汉语","世界","这里","自然","（）"});
     FuzzyConfig chinese_cfg; chinese_cfg.enabled=true;
     const float chinese_logits[]={1,.9f,.8f,.7f,.4f,-10};
@@ -35,7 +48,7 @@ int main(){
     // Loader rejects a wrong identity, length, flag, truncated or trailing payload.
     const char* guard_path="adaptive_fuzzy_guard_test.bin";
     std::array<uint8_t,47> fixture{};
-    std::memcpy(fixture.data(),"STFUZ001",8); fixture[8]=3;
+    std::memcpy(fixture.data(),"STFUZ002",8); fixture[8]=3;
     for(size_t i=12;i<44;++i) fixture[i]=0xaa;
     fixture[44]=1; fixture[45]=2;
     auto write_guard=[&](size_t n,bool trailing=false) {
@@ -51,6 +64,8 @@ int main(){
     assert(!loaded.load(guard_path,3,"wrong")&&loaded.size()==0);
     write_guard(fixture.size()-1); assert(!loaded.load(guard_path,3));
     write_guard(fixture.size(),true); assert(!loaded.load(guard_path,3));
+    fixture[7]='1';write_guard(fixture.size());assert(!loaded.load(guard_path,3)); // reject stale policy
+    fixture[7]='2';
     fixture[46]=3;write_guard(fixture.size());assert(!loaded.load(guard_path,3));
     fixture[0]=0;write_guard(fixture.size());assert(!loaded.load(guard_path,3));
     assert(std::remove(guard_path)==0);

@@ -7,13 +7,14 @@ import os
 import struct
 from pathlib import Path
 
-MAGIC = b"STFUZ001"
-KEYWORDS = set(""" if else elif for while do switch case default break continue return yield def class struct enum union typedef using namespace template typename public private protected static const constexpr consteval volatile mutable auto int float double char bool void long short signed unsigned true false null nullptr none import from as try catch except finally throw raise with async await match lambda pass in is not and or new delete operator sizeof typeof let var function export extends implements interface package module require include define endif ifdef ifndef elif pragma assert goto super self this select insert update drop where join on create table begin end then declare grant revoke commit rollback print fn mut pub impl trait unsafe move ref loop dyn crate use mod extern type guard defer protocol extension nil var val fun object when out override final sealed open internal global nonlocal del except synchronized transient native strictfp abstract instanceof throws boolean byte record number string of """.split())
+MAGIC = b"STFUZ002"
+LOGICAL_HAN = frozenset(("不","非","无","未","没","否"))
+KEYWORDS = set(""" if else elif for while do switch case default break continue return yield def class struct enum union typedef using namespace template typename public private protected static const constexpr consteval volatile mutable auto int float double char bool void long short signed unsigned true false null nullptr none import from as try catch except finally throw raise with async await match lambda pass in is not no never and or new delete operator sizeof typeof let var function export extends implements interface package module require include define endif ifdef ifndef elif pragma assert goto super self this select insert update drop where join on create table begin end then declare grant revoke commit rollback print fn mut pub impl trait unsafe move ref loop dyn crate use mod extern type guard defer protocol extension nil var val fun object when out override final sealed open internal global nonlocal del except synchronized transient native strictfp abstract instanceof throws boolean byte record number string of """.split())
 
 def kind(piece):
     if piece.startswith(" "):
         piece = piece[1:]
-    if not piece:
+    if not piece or piece in LOGICAL_HAN:
         return 0
     if piece.isascii() and piece.isalpha():
         return int(piece.lower() not in KEYWORDS)
@@ -114,6 +115,24 @@ def self_test():
     encoded = "".join(inv[b] for b in "中文".encode())
     raw = json.dumps({"model":{"type":"BPE","vocab":{encoded:0}},"decoder":{"type":"ByteLevel"}}).encode()
     assert build(raw)[44:] == b"\x02"
+    logical = ["不","非","无","未","没","否","not","no","never","true","false","null","none","nil"]
+    pieces = logical + [" " + p for p in logical] + [p.upper() for p in logical[6:]]
+    assert all(kind(p) == 0 for p in pieces)
+    # Exercise actual table generation, including the decoded ByteLevel and Metaspace forms.
+    pieces += ["世界", "hello"]
+    for decoder_type in (None, "ByteLevel", "Metaspace"):
+        if decoder_type == "ByteLevel":
+            encoded_pieces = ["".join(inv[b] for b in p.encode()) for p in pieces]
+        elif decoder_type == "Metaspace":
+            encoded_pieces = [p.replace(" ", "▁") for p in pieces]
+        else:
+            encoded_pieces = pieces
+        obj = {"model":{"type":"BPE","vocab":dict(zip(encoded_pieces,range(len(pieces))))}}
+        if decoder_type:
+            obj["decoder"] = {"type":decoder_type}
+        raw = json.dumps(obj).encode()
+        for allow_cjk in (True, False):
+            assert build(raw,allow_cjk=allow_cjk)[44:] == bytes(len(pieces)-2) + bytes((2 if allow_cjk else 0,1))
     print("fuzzy vocabulary guard self-test passed")
 
 def main():
