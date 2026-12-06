@@ -26,6 +26,7 @@
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/fetch_window_diag.hpp"
 #include "strata/core/fetch_dampener.hpp"
+#include "strata/core/inclusive_host.hpp"
 #include "strata/core/hit_hook.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
@@ -421,6 +422,7 @@ struct GpuPlanSink {
     int32_t cpu_jobs = 0;   ///< host only: the distinct experts the pool computes for the layer just published
     float* hit_out_dev = nullptr;   ///< device address of this group's hit_out buffer on the primary GPU (P2P peer scatter)
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
+    bool fetch_overwrite_safe = false;  ///< verifier certifies one serial group and a host-built plan
     FetchWindowDiag* fetch_diag = nullptr;  ///< borrowed only for the synchronous copyback callback
 };
 
@@ -698,6 +700,7 @@ struct ExpertDispatch {
     int64_t fetch_admitted = 0;
     FetchWindowDiag fetch_diag;
     FetchDampener fetch_dampener;
+    InclusiveSlotUpdates inclusive_fetch_updates;
     bool fetch_log_on = false;          ///< STRATA_ADAPT_FETCH_VERIFY: keep the admissions for a read-back
     std::vector<std::pair<int64_t, int32_t>> fetch_log;   ///< (layer * n_expert + expert, slot)
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows
@@ -827,6 +830,7 @@ public:
     uint64_t resident_bytes() const { return complement_bytes_; }
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_ready() const { return complement_ready_; }
+    bool inclusive_host() const { return inclusive_host_.active(); }
     uint64_t locked_bytes() const { return complement_locked_; }
     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
@@ -1286,6 +1290,11 @@ private:
     const uint8_t* complement_host_ = nullptr;
     const uint8_t* complement_device_ = nullptr;
     uint64_t complement_bytes_ = 0;
+    bool pin_cache_complement_impl(const ExpertCache& cache, std::string& err, bool pin,
+        const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
+        uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
+        bool inclusive);
+    InclusiveHostState inclusive_host_;
     std::vector<uint64_t> complement_offsets_;
     detail::ExchangeStorage exchange_storage_; // authoritative when active; original arenas still own memory
     bool complement_pinned_ = false;
