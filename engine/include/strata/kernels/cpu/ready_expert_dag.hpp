@@ -27,6 +27,9 @@ public:
         std::unique_lock<std::mutex> lock(mu_);
         for (;;) {
             if (!remaining_) return false;
+            // Home 0 always has active participants. Avoid assigning the last
+            // handful of tasks to slower clusters; already running tiles finish.
+            if (home > 0 && remaining_ <= 8) { cv_.wait(lock); continue; }
             for (int offset = 0; offset < (int)queues_.size(); ++offset) {
                 auto& q = queues_[(home + offset) % queues_.size()];
                 if (!q.empty()) { task = q.back(); q.pop_back(); return true; }
