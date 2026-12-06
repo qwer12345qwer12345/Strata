@@ -25,6 +25,7 @@
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/fetch_window_diag.hpp"
+#include "strata/core/fetch_dampener.hpp"
 #include "strata/core/hit_hook.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
@@ -696,6 +697,7 @@ struct ExpertDispatch {
     std::vector<uint8_t> fetch_avail;
     int64_t fetch_admitted = 0;
     FetchWindowDiag fetch_diag;
+    FetchDampener fetch_dampener;
     bool fetch_log_on = false;          ///< STRATA_ADAPT_FETCH_VERIFY: keep the admissions for a read-back
     std::vector<std::pair<int64_t, int32_t>> fetch_log;   ///< (layer * n_expert + expert, slot)
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows

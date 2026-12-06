@@ -5347,6 +5347,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+    if (d.fetch_dampener.enabled()) {
+        d.fetch_dampener.begin();
+        const size_t base = (size_t) d.layers * (size_t) d.n_expert;
+        for (int64_t i = 0; i < n_tok * k; ++i)
+            if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_dampener.observe(base + (size_t) ids[i]);
+    }
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
@@ -5527,20 +5533,24 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int cq[64], nc = 0;
             for (int q = 0; q < fetches; ++q) {
                 const int32_t e = ids[pcie_i0[q]];
-                if (use[e] >= d.fetch_min && (d.in_flight.empty() || d.in_flight[lb + (size_t) e] == 0) &&
+                if (d.fetch_dampener.promote(lb + (size_t) e) && use[e] >= d.fetch_min && (d.in_flight.empty() || d.in_flight[lb + (size_t) e] == 0) &&
                     (!d.fetch_resident || resident_file->has_resident(d.layers, e))) cq[nc++] = q;
             }
             std::stable_sort(cq, cq + nc, [&](int a, int b) { return use[ids[pcie_i0[a]]] > use[ids[pcie_i0[b]]]; });
+            auto victim_score = [&](int32_t e) {
+                return d.fetch_dampener.victim(lb + (size_t) e, use[e], d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0);
+            };
             int32_t vic[64];
             int nv = 0;
             for (int32_t e = 0; e < (int32_t) d.n_expert && nc > 0; ++e) {
                 if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0 ||
-                    (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0) ||
+                    (!d.fetch_dampener.enabled() && d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0) ||
+                    !d.fetch_dampener.evict(lb + (size_t) e) ||
                     (d.fetch_resident && resident_file->has_resident(d.layers, e))) continue;
                 if (nv < nc) vic[nv++] = e;
-                else if (use[e] < use[vic[nv - 1]]) vic[nv - 1] = e;
+                else if (victim_score(e) < victim_score(vic[nv - 1])) vic[nv - 1] = e;
                 else continue;
-                for (int j = nv - 1; j > 0 && use[vic[j]] < use[vic[j - 1]]; --j) std::swap(vic[j], vic[j - 1]);
+                for (int j = nv - 1; j > 0 && victim_score(vic[j]) < victim_score(vic[j - 1]); --j) std::swap(vic[j], vic[j - 1]);
             }
             struct Admission { int pcie_q; int32_t in, out, slot; int64_t exchange_q; };
             Admission admitted[64];
@@ -5551,12 +5561,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int j = 0; j < nc && j < nv && na < 64 && (!d.fetch_resident || na < exchange_room); ++j) {
                 const int q = cq[j];
                 const int32_t e = ids[pcie_i0[q]], v = vic[j];
-                if (use[e] < use[v] + d.fetch_margin) break;
+                if (use[e] < victim_score(v) + d.fetch_margin) break;
                 const int32_t slot = d.res_mut[lb + (size_t) v];
                 if (slot < 0) continue;
                 admitted[na] = {q, e, v, slot, exchange_used + na};
                 if (d.fetch_resident && resident_file->exchange_buffer(admitted[na].exchange_q, d.layers) == nullptr)
                     continue;
+                if (!d.fetch_dampener.reserve(bb, d.fetch_resident, d.fetch_resident && na == 0)) break;
                 ++na;
             }
             d.fetch_diag.elapsed(d.fetch_diag.admission_scan_ns, scan_start);
@@ -5597,6 +5608,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                                                           : (size_t) a.slot * (size_t) d.cache_blob));
                 d.res_mut[src] = -1;   // kNotResident; the RAM ownership exchange commits after the graph finishes
                 d.res_mut[dst] = a.slot;
+                d.fetch_dampener.swapped(dst, src);
                 ++d.fetch_admitted;
                 if (d.fetch_diag.enabled) ++d.fetch_diag.admitted;
                 d.res_dirty = true;

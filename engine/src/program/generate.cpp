@@ -14588,6 +14588,9 @@ int main(int argc, char** argv) {
             }
             else {
                 drive.d.fetch_admit = adapt_fetch();
+                drive.d.fetch_dampener.init(strata::core::FetchDampener::from_env(), host_res.size());
+                if (drive.d.fetch_dampener.enabled())
+                    std::fprintf(stderr, "strata: adaptive fetch dampener on (serial verifier, shared refill budget)\n");
                 drive.d.fetch_resident = src.complement_ready();
                 drive.d.res_mut = host_res.data();
                 drive.d.in_flight.assign(host_res.size(), 0);
@@ -14603,6 +14606,8 @@ int main(int argc, char** argv) {
                              drive.d.fetch_resident ? "; RAM complement ownership is exchanged after the window copy completes" : "");
             }
         }
+        if (strata::core::FetchDampener::requested() && !drive.d.fetch_dampener.enabled())
+            std::fprintf(stderr, "strata: adaptive fetch dampener off: serial ADAPT_FETCH unavailable\n");
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
         std::vector<double> heat;
@@ -14749,6 +14754,7 @@ int main(int argc, char** argv) {
             }
         };
         auto finish_fetch_exchanges = [&](std::string& e) -> bool {
+            drive.d.fetch_dampener.finish();
             auto& diag = drive.d.fetch_diag;
             if (drive.d.fetch_exchanges.empty()) {
                 drive.d.fetch_exchange_active = false;
@@ -14891,9 +14897,10 @@ int main(int argc, char** argv) {
                 const float* u = drive.d.usage.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
-                    else if (pinned_pair.empty() || !pinned_pair[(size_t) l * g.n_expert + e])
-                        vict.emplace_back(u[e], e);
+                    const size_t key = (size_t) l * (size_t) g.n_expert + (size_t) e;
+                    if (r[e] < 0) { if (drive.d.fetch_dampener.promote(key) && u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+                    else if (drive.d.fetch_dampener.evict(key) && (drive.d.fetch_dampener.enabled() || pinned_pair.empty() || !pinned_pair[key]))
+                        vict.emplace_back(drive.d.fetch_dampener.victim(key, u[e], !pinned_pair.empty() && pinned_pair[key]), e);
                 }
                 if (cand.empty() || vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -14907,6 +14914,16 @@ int main(int argc, char** argv) {
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if (drive.d.fetch_dampener.enabled()) {
+                bool copyback_batch = false;
+                swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const Swap& x) {
+                    const bool back = src.complement_ready() && src.has_resident(x.layer, x.in) && !src.has_resident(x.layer, x.out);
+                    if (!drive.d.fetch_dampener.reserve(strata::kernels::cpu::expert_layout().blob_bytes(x.layer),
+                                                        back, back && !copyback_batch)) return true;
+                    copyback_batch = copyback_batch || back;
+                    return false;
+                }), swaps.end());
+            }
             if (aov) {   // 0.1.43: the copies go in layer order and each layer's landing is told to the verify window
                 std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
                 agate.landed.store(-1, std::memory_order_release);
@@ -14929,6 +14946,10 @@ int main(int argc, char** argv) {
                 return {&xcache, adapt_stream, -1};
             };
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, home_of)) return false;
+            if (drive.d.fetch_dampener.enabled())
+                for (const Swap& x : swaps)
+                    drive.d.fetch_dampener.swapped((size_t) x.layer * (size_t) g.n_expert + (size_t) x.in,
+                                                  (size_t) x.layer * (size_t) g.n_expert + (size_t) x.out);
             adapt_nswaps += (int64_t) swaps.size();   // (read after the thread's join)
             if (pin_blobs_on()) {   // lock the batch's source pages (a file-backed arena on AMD; see pin_blobs)
                 std::vector<std::pair<uintptr_t, uintptr_t>> spans;
@@ -24360,6 +24381,9 @@ int main(int argc, char** argv) {
             }
             else {
                 drive.d.fetch_admit = adapt_fetch();
+                drive.d.fetch_dampener.init(strata::core::FetchDampener::from_env(), host_res.size());
+                if (drive.d.fetch_dampener.enabled())
+                    std::fprintf(stderr, "strata: adaptive fetch dampener on (serial verifier, shared refill budget)\n");
                 drive.d.fetch_resident = src.complement_ready();
                 drive.d.res_mut = host_res.data();
                 drive.d.in_flight.assign(host_res.size(), 0);
@@ -24376,6 +24400,8 @@ int main(int argc, char** argv) {
                              drive.d.fetch_resident ? "; RAM complement ownership is exchanged after the window copy completes" : "");
             }
         }
+        if (strata::core::FetchDampener::requested() && !drive.d.fetch_dampener.enabled())
+            std::fprintf(stderr, "strata: adaptive fetch dampener off: serial ADAPT_FETCH unavailable\n");
         // before every window: the device's table follows the host's (the tier's evictions while its copies are in
         // flight, STRATA_ADAPT_FETCH's admissions - see the serve path); the hook's captures live in this block, so it
         // is taken off the verifier when the block ends
@@ -24473,6 +24499,7 @@ int main(int argc, char** argv) {
             }
         };
         auto finish_fetch_exchanges = [&](std::string& e) -> bool {
+            drive.d.fetch_dampener.finish();
             auto& diag = drive.d.fetch_diag;
             if (drive.d.fetch_exchanges.empty()) {
                 drive.d.fetch_exchange_active = false;
@@ -24524,8 +24551,9 @@ int main(int argc, char** argv) {
                 const float* u = drive.d.usage.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
+                    const size_t key = (size_t) l * (size_t) g.n_expert + (size_t) e;
+                    if (r[e] < 0) { if (drive.d.fetch_dampener.promote(key) && u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+                    else if (drive.d.fetch_dampener.evict(key)) vict.emplace_back(drive.d.fetch_dampener.victim(key, u[e]), e);
                 }
                 if (cand.empty() || vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -24539,6 +24567,16 @@ int main(int argc, char** argv) {
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if (drive.d.fetch_dampener.enabled()) {
+                bool copyback_batch = false;
+                swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const Swap& x) {
+                    const bool back = src.complement_ready() && src.has_resident(x.layer, x.in) && !src.has_resident(x.layer, x.out);
+                    if (!drive.d.fetch_dampener.reserve(strata::kernels::cpu::expert_layout().blob_bytes(x.layer),
+                                                        back, back && !copyback_batch)) return true;
+                    copyback_batch = copyback_batch || back;
+                    return false;
+                }), swaps.end());
+            }
             // this (non-serve) path refills CUDA0's cache only, so its copies back read CUDA0's cache too
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps,
                                       [&](int64_t) -> SwapHome { return {&xcache, adapt_stream, -1}; })) {
@@ -24592,6 +24630,10 @@ int main(int argc, char** argv) {
                 return false;
             }
             if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
+            if (drive.d.fetch_dampener.enabled())
+                for (const Swap& x : swaps)
+                    drive.d.fetch_dampener.swapped((size_t) x.layer * (size_t) g.n_expert + (size_t) x.in,
+                                                  (size_t) x.layer * (size_t) g.n_expert + (size_t) x.out);
             if (trace_adapt)
                 std::fprintf(stderr, "strata: ADAPT round=%lld swapped %zu of %d slots, usage decayed\n",
                              (long long) adapt_rounds, swaps.size(), o.adapt_swaps);
