@@ -24,6 +24,7 @@
 #include <atomic>
 #include <mutex>
 #include <thread>
+#include "strata/platform/explicit_thread_affinity.hpp"
 #include <vector>
 #include <stdexcept>
 
@@ -794,7 +795,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 for (size_t i = lo; i < hi; ++i) ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
                 valid_rows.fetch_add(ok, std::memory_order_relaxed);
             };
-            for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
+            for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back([&, tid] { strata::platform::explicit_thread_affinity("STRATA_PLE_CPUS", "strata-ple", false); work(tid); });
             work(0u);
             for (auto& th : workers) th.join();
             strata::core::progress_beat();
@@ -821,7 +822,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                     for (size_t i = lo; i < hi; ++i) ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
                     valid_rows.fetch_add(ok, std::memory_order_relaxed);
                 };
-                for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
+                for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back([&, tid] { strata::platform::explicit_thread_affinity("STRATA_PLE_CPUS", "strata-ple", false); work(tid); });
                 work(0u);
                 for (auto& th : workers) th.join();
             }
