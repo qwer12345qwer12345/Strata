@@ -3,7 +3,7 @@
 // Q4_K gate/up (2560 -> 640) and Q5_1 / Q8_0 down (640 -> 2560) experts in one big arena, a layer call picks ~7-8 distinct experts of 1-3 tokens at random and
 // runs them through the pool's own run_split_multi_native (the engine's entry point), so every expert is a cold read like the engine's.  Modes:
 //   bwg_pool_bench [--workers 22] [--tasks 0] [--host 1] [--gu 12] [--down 7] [--arena-mb 6000] [--calls 3000] [--warm 300] [--distinct 7.7] [--thp 0|1]
-//                  [--nt1 0.78] [--seed 1] [--pin 1] [--sum 1]
+//                  [--nt1 0.78] [--fixed-nt N] [--seed 1] [--pin 1] [--sum 1]
 //   bwg_pool_bench --direct [--arena-mb N] [--calls N]      one thread, native_gu_rows + native_down_rows over whole experts (hot when the arena is small)
 // Prints ms per layer call (median, mean) and, with --sum, an FNV hash of the outputs of the first calls so two builds / switch settings can be compared bit for bit.
 #include "strata/kernels/cpu/expert.hpp"
@@ -108,6 +108,7 @@ uint64_t fnv(const void* p, size_t n, uint64_t h) {
 
 int main(int argc, char** argv) {
     int readonly = 0, mt = 0, workers = 22, tasks = 0, host = 1, gu = 12, down = 7, calls = 3000, warm = 300, thp = 0, pin = 1, direct = 0, sum = 0;
+    int fixed_nt = 0;
     double arena_mb = 6000, distinct = 7.7, nt1 = 0.78, spread = 6.0;
     uint64_t seed = 1;
     for (int i = 1; i < argc; ++i) {
@@ -124,6 +125,7 @@ int main(int argc, char** argv) {
         else if (a == "--distinct") distinct = std::atof(val());
         else if (a == "--thp") thp = std::atoi(val());
         else if (a == "--nt1") nt1 = std::atof(val());
+        else if (a == "--fixed-nt") { fixed_nt = std::atoi(val()); if (fixed_nt < 1 || fixed_nt > cpu::MAXT) { std::fprintf(stderr, "invalid --fixed-nt\n"); return 2; } }
         else if (a == "--spread") spread = std::atof(val());
         else if (a == "--seed") seed = (uint64_t) std::atoll(val());
         else if (a == "--pin") pin = std::atoi(val());
@@ -275,7 +277,7 @@ int main(int argc, char** argv) {
             j = cpu::ExpertJobMulti();
             j.blob = arena + (size_t) (rng.next() % E) * ebytes;
             const double u = rng.uni();
-            j.nt = u < nt1 ? 1 : u < nt1 + (1.0 - nt1) * 0.6 ? 2 : 3;
+            j.nt = fixed_nt ? fixed_nt : (u < nt1 ? 1 : u < nt1 + (1.0 - nt1) * 0.6 ? 2 : 3);
             for (int t = 0; t < j.nt; ++t) {
                 j.nact[t] = act[(size_t) t].data();
                 j.act[t] = &qact[(size_t) t];
