@@ -487,6 +487,12 @@ if(STRATA_BUILD_TESTS)
     set_tests_properties(native_hadamard_test PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     # the CPU trellis kernels (tq_cpu.hpp): AVX2 / AVX-512 vs the scalar kernel bit for bit, vs ggml-cpu's vec_dot
     # and to_float, plain and with the Hadamard rotation; `tq_cpu_parity --bench` is the micro-benchmark
+    # Draft CPU-only IQ4 benchmark: not linked into production dispatch.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND STRATA_CPU_X86 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      add_executable(iq4_native_bench src/kernels/cpu/iq4_native_bench.cpp src/kernels/cpu/vnni_iq4.cpp)
+      target_link_libraries(iq4_native_bench PRIVATE strata_kernels_cpu)
+      target_compile_features(iq4_native_bench PRIVATE cxx_std_17)
+    endif()
     add_executable(tq_cpu_parity src/kernels/cpu/tq_cpu_parity.cpp)
     target_link_libraries(tq_cpu_parity PRIVATE strata_kernels_cpu)
     add_test(NAME tq_cpu_parity COMMAND tq_cpu_parity)
