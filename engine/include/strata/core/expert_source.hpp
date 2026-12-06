@@ -831,6 +831,8 @@ public:
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_ready() const { return complement_ready_; }
     bool inclusive_host() const { return inclusive_host_.active(); }
+    bool requires_complement_exchange() const { return inclusive_host_.needs_copyback(); }
+    void allow_inclusive_host(bool allowed) { inclusive_host_allowed_ = allowed; }
     uint64_t locked_bytes() const { return complement_locked_; }
     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
@@ -1295,6 +1297,7 @@ private:
         uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
         bool inclusive);
     InclusiveHostState inclusive_host_;
+    bool inclusive_host_allowed_ = true;
     std::vector<uint64_t> complement_offsets_;
     detail::ExchangeStorage exchange_storage_; // authoritative when active; original arenas still own memory
     bool complement_pinned_ = false;

@@ -11641,6 +11641,7 @@ int main(int argc, char** argv) {
 #endif
         const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
         src.budget_is_automatic(ram_fallback_resident);   // its clamp line then names no flag
+        src.allow_inclusive_host(!multi_gpu && !peer.valid() && !remote_opt && o.pipeline_windows <= 0 && !o.spec_split && o.batch <= 0);
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
                                                     o.resident_headroom, o.resident_budget, &rank_all);
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
@@ -11708,6 +11709,7 @@ int main(int argc, char** argv) {
                                     : "A larger --resident-budget-gib (the lend region comes after the ranked experts), or a smaller --prefill,")
                              : "A smaller --prefill, or auto,");
         if (resident_ok) {
+            if (src.inclusive_host() && o.adapt_async) adapt_async_off("Inclusive Host requires serial refill publication");
             // --adapt-async: twice the exchange buffers - the second half bounces the copies in whose source is not
             // page-locked (an asynchronous copy instead of the driver's staged, synchronous one)
             if (o.adapt_async && !src.reserve_exchanges(2 * std::min<int64_t>(o.adapt_swaps, 96), err,
@@ -14599,11 +14601,9 @@ int main(int argc, char** argv) {
             }
             else {
                 drive.d.fetch_admit = adapt_fetch();
-                drive.d.fetch_dampener.init(strata::core::FetchDampener::from_env(), host_res.size());
-                if (drive.d.fetch_dampener.enabled())
-                    std::fprintf(stderr, "strata: adaptive fetch dampener on (serial verifier, shared refill budget)\n");
                 drive.d.fetch_resident = src.complement_ready();
                 drive.d.res_mut = host_res.data();
+                if (src.inclusive_host()) drive.d.inclusive_fetch_updates.prepare(host_res.size());
                 drive.d.in_flight.assign(host_res.size(), 0);
                 drive.d.fetch_avail.assign((size_t) g.n_layers, 0);
                 if (drive.d.fetch_resident && !src.inclusive_host())
@@ -14618,8 +14618,14 @@ int main(int argc, char** argv) {
                               drive.d.fetch_resident ? "; RAM complement ownership is exchanged after the window copy completes" : "");
             }
         }
-        if (strata::core::FetchDampener::requested() && !drive.d.fetch_dampener.enabled())
-            std::fprintf(stderr, "strata: adaptive fetch dampener off: serial ADAPT_FETCH unavailable\n");
+        if (strata::core::FetchDampener::requested()) {
+            if (fetch_off == nullptr && !drive.d.usage.empty() && o.spec > 0 && drive.d.fs == nullptr) {
+                drive.d.fetch_dampener.init(strata::core::FetchDampener::from_env(), host_res.size());
+                std::fprintf(stderr, "strata: adaptive fetch dampener on (serial verifier, shared refill budget)\n");
+            } else {
+                std::fprintf(stderr, "strata: adaptive fetch dampener off: serial adaptive verifier unavailable\n");
+            }
+        }
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
         std::vector<double> heat;
@@ -14652,7 +14658,8 @@ int main(int argc, char** argv) {
         // A peer tier (--peer-device) joins the overlap: measured on one rig so far (RTX 5060 Ti x8 + RTX 3060, IQ3_XXS),
         // where the blocking wait took 3-8 ms of a 27-43 ms window.
         const bool aov_want = adapt_overlap();
-        const char* aov_why = multi_gpu || !stages.empty() ? "not on a layer split"
+        const char* aov_why = src.inclusive_host() ? "Inclusive Host publishes only completed refills"
+                              : multi_gpu || !stages.empty() ? "not on a layer split"
                               : remote_opt ? "not with --remote-expert-opt"
                               : o.adapt_async ? "not with --adapt-async"
                               : o.pipeline_windows > 0 ? "not with --pipeline-windows"
@@ -14737,7 +14744,11 @@ int main(int argc, char** argv) {
                 }
                 return;
             }
-            if (wait) cudaEventSynchronize(adapt_ev);
+            if (wait) {
+                const cudaError_t landed = cudaEventSynchronize(adapt_ev);
+                if ((src.inclusive_host() || drive.d.fetch_dampener.enabled()) && landed != cudaSuccess)
+                    exit_gpu_fatal(std::string("adaptive refill completion: ") + cudaGetErrorString(landed));
+            }
             else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
             for (auto& st : stages)
                 if (st->adapt_live) {
@@ -14749,6 +14760,7 @@ int main(int argc, char** argv) {
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
                 host_res[(size_t) i] = slot;
+                drive.d.fetch_dampener.promoted((size_t) i);
                 srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) i] = 0;
             }
@@ -14779,7 +14791,7 @@ int main(int argc, char** argv) {
                         drive.d.res_dirty_idx.push_back((int32_t) x.in);
                     })) {
                     e = "Inclusive Host: GPU slot publication no longer matches its reservation";
-                    return false;
+                    exit_gpu_fatal(e);
                 }
                 diag.elapsed(diag.commit_ns, start);
             }
@@ -14975,10 +14987,9 @@ int main(int argc, char** argv) {
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, home_of)) return false;
             if (drive.d.fetch_dampener.enabled())
                 for (const Swap& x : swaps)
-                    drive.d.fetch_dampener.swapped((size_t) x.layer * (size_t) g.n_expert + (size_t) x.in,
-                                                  (size_t) x.layer * (size_t) g.n_expert + (size_t) x.out);
+                    drive.d.fetch_dampener.evicted((size_t) x.layer * (size_t) g.n_expert + (size_t) x.out);
             adapt_nswaps += (int64_t) swaps.size();   // (read after the thread's join)
-            if (pin_blobs_on()) {   // lock the batch's source pages (a file-backed arena on AMD; see pin_blobs)
+            if (!src.inclusive_host() && pin_blobs_on()) {   // lock the batch's source pages (a file-backed arena on AMD; see pin_blobs)
                 std::vector<std::pair<uintptr_t, uintptr_t>> spans;
                 for (const Swap& s : swaps)
                     if (const uint8_t* b = srcp->blob_stable(s.layer, s.in))
@@ -15070,7 +15081,11 @@ int main(int argc, char** argv) {
                              cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
-            if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
+            if (!swaps.empty()) {
+                const cudaError_t recorded = cudaEventRecord(adapt_ev, adapt_stream);
+                if ((src.inclusive_host() || drive.d.fetch_dampener.enabled()) && recorded != cudaSuccess)
+                    exit_gpu_fatal(std::string("adaptive refill event: ") + cudaGetErrorString(recorded));
+            }
             // #2188: hand the copies and their landing signals to the GPU now.  WDDM batches a stream's work until a
             // driver call flushes it, and the verify window only spins on the pinned int (Linux submits at once: no-op)
             if (aov && agate.hland != nullptr && !swaps.empty()) (void) cudaStreamQuery(adapt_stream);
@@ -15180,7 +15195,7 @@ int main(int argc, char** argv) {
         const size_t a_batch = a_arena ? (size_t) std::max(0, a_env("STRATA_ADAPT_ASYNC_BATCH", 0)) : 0;
         // o.adapt_async_self (arena, one GPU, nothing explicit): the homes are set up, the job thread is created only when the
         // session's measurement turns the asynchronous tier on (asw_*, in the decode loop)
-        const bool a_self = o.adapt_async_self && !o.adapt_async && a_arena && !drive.d.usage.empty();
+        const bool a_self = o.adapt_async_self && !o.adapt_async && a_arena && !drive.d.usage.empty() && !drive.d.fetch_dampener.enabled();
         if ((o.adapt_async || a_self) && !drive.d.usage.empty() &&
             ((src.complement_ready() && src.exchange_capacity() >= 2 * a_cap) || a_arena)) {
             ahomes.push_back({&xcache, adapt_stream, adapt_ev, 0, false});
@@ -15939,8 +15954,11 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
+                    drive.d.fetch_dampener.begin();
                     wok = ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed;
                     if (wok && !finish_fetch_exchanges(werr)) wok = false;
+                    if (!wok && !drive.d.inclusive_fetch_updates.empty()) exit_gpu_fatal("unfinished Inclusive Host fetch during warm-up: " + werr);
+                    if (!wok) drive.d.fetch_dampener.finish();
                     char wb[48];
                     std::snprintf(wb, sizeof wb, "%s%d:%.0f", wlist.empty() ? "" : " ", t,
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -16801,6 +16819,7 @@ int main(int argc, char** argv) {
                 ver.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
             }
             const Clock::time_point w0 = Clock::now();
+            drive.d.fetch_dampener.begin();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
@@ -20263,8 +20282,11 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
+                    drive.d.fetch_dampener.begin();
                     if (!ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) || drive.d.failed) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+                        if (!drive.d.inclusive_fetch_updates.empty()) exit_gpu_fatal("unfinished Inclusive Host fetch during prompt: " + e);
+                        drive.d.fetch_dampener.finish();
                         return false;
                     }
                     if (!finish_fetch_exchanges(e)) return false;
@@ -22822,6 +22844,7 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
+                drive.d.fetch_dampener.begin();
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
@@ -24408,11 +24431,9 @@ int main(int argc, char** argv) {
             }
             else {
                 drive.d.fetch_admit = adapt_fetch();
-                drive.d.fetch_dampener.init(strata::core::FetchDampener::from_env(), host_res.size());
-                if (drive.d.fetch_dampener.enabled())
-                    std::fprintf(stderr, "strata: adaptive fetch dampener on (serial verifier, shared refill budget)\n");
                 drive.d.fetch_resident = src.complement_ready();
                 drive.d.res_mut = host_res.data();
+                if (src.inclusive_host()) drive.d.inclusive_fetch_updates.prepare(host_res.size());
                 drive.d.in_flight.assign(host_res.size(), 0);
                 drive.d.fetch_avail.assign((size_t) g.n_layers, 0);
                 if (drive.d.fetch_resident && !src.inclusive_host())
@@ -24428,8 +24449,14 @@ int main(int argc, char** argv) {
                               drive.d.fetch_resident ? "; RAM complement ownership is exchanged after the window copy completes" : "");
             }
         }
-        if (strata::core::FetchDampener::requested() && !drive.d.fetch_dampener.enabled())
-            std::fprintf(stderr, "strata: adaptive fetch dampener off: serial ADAPT_FETCH unavailable\n");
+        if (strata::core::FetchDampener::requested()) {
+            if (fetch_off == nullptr && !drive.d.usage.empty() && o.spec > 0 && drive.d.fs == nullptr) {
+                drive.d.fetch_dampener.init(strata::core::FetchDampener::from_env(), host_res.size());
+                std::fprintf(stderr, "strata: adaptive fetch dampener on (serial verifier, shared refill budget)\n");
+            } else {
+                std::fprintf(stderr, "strata: adaptive fetch dampener off: serial adaptive verifier unavailable\n");
+            }
+        }
         // before every window: the device's table follows the host's (the tier's evictions while its copies are in
         // flight, STRATA_ADAPT_FETCH's admissions - see the serve path); the hook's captures live in this block, so it
         // is taken off the verifier when the block ends
@@ -24499,7 +24526,11 @@ int main(int argc, char** argv) {
             if (pending.empty()) return;
             // STRATA_TRACE_ADAPT=1: whether a round's copies had landed when the next window read the table
             static const bool trace_pending = std::getenv("STRATA_TRACE_ADAPT") != nullptr;
-            if (wait) cudaEventSynchronize(adapt_ev);
+            if (wait) {
+                const cudaError_t landed = cudaEventSynchronize(adapt_ev);
+                if ((src.inclusive_host() || drive.d.fetch_dampener.enabled()) && landed != cudaSuccess)
+                    exit_gpu_fatal(std::string("adaptive refill completion: ") + cudaGetErrorString(landed));
+            }
             else if (cudaEventQuery(adapt_ev) != cudaSuccess) {
                 if (trace_pending)
                     std::fprintf(stderr, "strata: PENDING not landed, %zu stay non-resident this window\n",
@@ -24512,6 +24543,7 @@ int main(int argc, char** argv) {
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
                 host_res[(size_t) i] = slot;
+                drive.d.fetch_dampener.promoted((size_t) i);
                 srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) i] = 0;
             }
@@ -24540,7 +24572,7 @@ int main(int argc, char** argv) {
                         drive.d.res_dirty_idx.push_back((int32_t) x.in);
                     })) {
                     e = "Inclusive Host: GPU slot publication no longer matches its reservation";
-                    return false;
+                    exit_gpu_fatal(e);
                 }
                 diag.elapsed(diag.commit_ns, start);
             }
@@ -24626,7 +24658,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: an adaptive refill failed (copying evicted experts back)\n");
                 return false;
             }
-            if (pin_blobs_on()) {   // lock the batch's source pages (a file-backed arena on AMD; see pin_blobs)
+            if (!src.inclusive_host() && pin_blobs_on()) {   // lock the batch's source pages (a file-backed arena on AMD; see pin_blobs)
                 std::vector<std::pair<uintptr_t, uintptr_t>> spans;
                 for (const Swap& s : swaps)
                     if (const uint8_t* b = srcp->blob_stable(s.layer, s.in))
@@ -24672,11 +24704,14 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: an adaptive refill failed\n");
                 return false;
             }
-            if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
+            if (!swaps.empty()) {
+                const cudaError_t recorded = cudaEventRecord(adapt_ev, adapt_stream);
+                if ((src.inclusive_host() || drive.d.fetch_dampener.enabled()) && recorded != cudaSuccess)
+                    exit_gpu_fatal(std::string("adaptive refill event: ") + cudaGetErrorString(recorded));
+            }
             if (drive.d.fetch_dampener.enabled())
                 for (const Swap& x : swaps)
-                    drive.d.fetch_dampener.swapped((size_t) x.layer * (size_t) g.n_expert + (size_t) x.in,
-                                                  (size_t) x.layer * (size_t) g.n_expert + (size_t) x.out);
+                    drive.d.fetch_dampener.evicted((size_t) x.layer * (size_t) g.n_expert + (size_t) x.out);
             if (trace_adapt)
                 std::fprintf(stderr, "strata: ADAPT round=%lld swapped %zu of %d slots, usage decayed\n",
                              (long long) adapt_rounds, swaps.size(), o.adapt_swaps);
@@ -25009,6 +25044,7 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
+            drive.d.fetch_dampener.begin();
             if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.

@@ -110,13 +110,16 @@ struct FetchDampener {
         used_syncs += new_sync ? 1 : 0;
         return true;
     }
-    void swapped(size_t in, size_t out) {
-        if (!enabled() || in >= evidence.size() || out >= evidence.size()) return;
-        evidence[in].last_promoted_epoch = epoch;
+    void promoted(size_t in) {
+        if (enabled() && in < evidence.size()) evidence[in].last_promoted_epoch = epoch;
+    }
+    void evicted(size_t out) {
+        if (!enabled() || out >= evidence.size()) return;
         evidence[out].last_evicted_epoch = epoch;
         evidence[out].distinct_window_hits = 0;
         evidence[out].last_seen_epoch = 0;
     }
+    void swapped(size_t in, size_t out) { promoted(in); evicted(out); }
 };
 
 }  // namespace strata::core

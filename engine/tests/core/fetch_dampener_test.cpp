@@ -4,8 +4,16 @@
 #include <limits>
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (false)
-int main() {
+int main(int argc, char** argv) {
     using D = strata::core::FetchDampener;
+    if (argc > 1 && std::strcmp(argv[1], "--env") == 0) {
+        const auto config = D::from_env();
+        CHECK(config.enabled && config.hits == 3 && config.history == 9);
+        CHECK(config.protection == 5 && config.cooldown == 4 && config.swaps == 7);
+        CHECK(config.bytes == 123456 && config.syncs == 0 && config.anchor == 1.5f);
+        std::puts("fetch_dampener_env_test: PASS");
+        return 0;
+    }
     D d;
     D::Config c;
     d.init(c, 4);
@@ -38,6 +46,10 @@ int main() {
     c.swaps = 5; c.bytes = 0; c.syncs = 0; d.init(c, 2); d.begin();
     CHECK(!d.reserve(1, false, false) && !d.reserve(0, true, true));
     CHECK(D::number("STRATA_TEST_NONEXISTENT_DAMPENER_VAR", 7) == 7);
+    c.swaps = 5; c.bytes = 100; c.syncs = 5; d.init(c, 2); d.begin();
+    d.evicted(1); CHECK(d.evidence[1].last_evicted_epoch == 1 && d.evidence[0].last_promoted_epoch == 0);
+    d.finish(); d.begin(); d.finish(); d.promoted(0);
+    CHECK(d.evidence[0].last_promoted_epoch == 2 && !d.evict(0));
     std::puts("fetch_dampener_test: PASS");
     return 0;
 }

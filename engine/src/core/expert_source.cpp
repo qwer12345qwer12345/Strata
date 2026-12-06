@@ -3866,12 +3866,12 @@ bool FileExpertSource::pin_cache_complement(
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
     uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
     if (InclusiveHostState::requested() && budget_bytes != kResidentWhatFits && !complement_ready_) {
-        if (additional_gpu_pairs.empty()) {
+        if (additional_gpu_pairs.empty() && inclusive_host_allowed_) {
             if (pin_cache_complement_impl(cache, err, pin, additional_gpu_pairs, lend_from_slot,
                                           headroom_bytes, budget_bytes, rank, true)) return true;
             std::fprintf(stderr, "FileExpertSource: Inclusive Host unavailable (%s); falling back to Exclusive RAM\n", err.c_str());
         } else {
-            std::fprintf(stderr, "FileExpertSource: Inclusive Host requires one GPU cache; falling back to Exclusive RAM\n");
+            std::fprintf(stderr, "FileExpertSource: Inclusive Host requires a serial single-GPU cache; falling back to Exclusive RAM\n");
         }
     }
     return pin_cache_complement_impl(cache, err, pin, additional_gpu_pairs, lend_from_slot,
@@ -4221,11 +4221,12 @@ bool FileExpertSource::pin_cache_complement_impl(
         // STRATA_PIN_GUARD=0 pages-locks in one go as before, =2 always registers in steps (a test); STRATA_PIN_RESERVE_GIB
         // is the RAM that must stay above every step (default: the resident headroom, at least 2 GiB)
         // STRATA_NUMA_SPLIT placement forces the drop and the paced path whatever the guard (STRATA_PIN_GUARD=0 included)
-        const uint64_t pace_reserve = [&] {
+        uint64_t pace_reserve = [&] {
             const char* v = std::getenv("STRATA_PIN_RESERVE_GIB");
             return v != nullptr && std::atof(v) > 0 ? (uint64_t) (std::atof(v) * 1073741824.0)
                                                      : std::max<uint64_t>(headroom_bytes, 2ull << 30);
         }();
+        if (inclusive) pace_reserve = std::max(pace_reserve, std::max<uint64_t>(headroom_bytes, 2ull << 30));
 #if defined(__linux__)
         if (pin) {
             static const int guard = [] {
@@ -4249,10 +4250,10 @@ bool FileExpertSource::pin_cache_complement_impl(
                     std::fprintf(stderr, "FileExpertSource: STRATA_PIN_GUARD=0 overridden: NUMA placement needs the "
                                          "paced path\n");
             }
-            if (guard == 2 || numa.place) {
+            if (guard == 2 || numa.place || inclusive) {
                 paced = true;
                 std::fprintf(stderr, "FileExpertSource: %s: page-locking the complement in steps\n",
-                             guard == 2 ? "STRATA_PIN_GUARD=2" : "STRATA_NUMA_SPLIT");
+                             inclusive ? "Inclusive Host" : guard == 2 ? "STRATA_PIN_GUARD=2" : "STRATA_NUMA_SPLIT");
             } else if (guard != 0 && free_memory_bytes(free_now) &&
                        detail::pin_depends_on_reclaim(free_now, bytes, pace_reserve)) {
                 drop_file_cache();
@@ -5237,6 +5238,7 @@ bool ExpertDispatch::fetch_can(int64_t layer) const {
     if (!(fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr && plan->pcie_mode == 2 &&
           plan->dst2 != nullptr && peer == nullptr && remote_count == 0 && fs == nullptr && pcie_num > 0 &&
           src != nullptr && src->pcie_layer(layer))) return false;
+    if (fetch_dampener.enabled() && !plan->fetch_overwrite_safe) return false;
     if (!fetch_resident) return true;
     const auto* file = dynamic_cast<const FileExpertSource*>(src);
     if (file != nullptr && file->inclusive_host()) return plan->fetch_overwrite_safe;
@@ -5444,7 +5446,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
     if (d.fetch_dampener.enabled()) {
-        d.fetch_dampener.begin();
         const size_t base = (size_t) d.layers * (size_t) d.n_expert;
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_dampener.observe(base + (size_t) ids[i]);
@@ -5534,7 +5535,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const bool fetch_on = m > 0 && d.fetch_can(d.layers);
         auto* resident_file = d.fetch_resident ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
         const bool inclusive = resident_file != nullptr && resident_file->inclusive_host();
-        const bool copyback = d.fetch_resident && !inclusive;
+        const bool copyback = d.fetch_resident && (resident_file == nullptr || resident_file->requires_complement_exchange());
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         bool pick[kMaxWindowEntries];
         if (fetch_on) {

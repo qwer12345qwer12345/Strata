@@ -4,8 +4,13 @@
 #include <limits>
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (false)
-int main() {
+int main(int argc, char** argv) {
     using namespace strata::core;
+    if (argc > 1 && std::strcmp(argv[1], "--env") == 0) {
+        CHECK(InclusiveHostState::requested());
+        std::puts("inclusive_host_env_test: PASS");
+        return 0;
+    }
     InclusiveHostState host;
     CHECK(!host.active() && host.needs_copyback() && host.allows_host_mutation());
     CHECK(!InclusiveHostState::fits(8, 10, 3, 20));
@@ -23,6 +28,8 @@ int main() {
     std::array<int32_t, 4> res{{0, -1, 1, -1}};
     std::array<std::array<uint8_t, 2>, 2> gpu{{{{11, 12}}, {{31, 32}}}};
     InclusiveSlotUpdates pending;
+    CHECK(!pending.stage(res.data(), res.size(), 1, 0, 0, true));
+    pending.prepare(res.size());
     int back = 0, mutation = 0, published = 0;
     auto publish = [&](const InclusiveSlotUpdates::Update&) { ++published; };
     for (int cycle = 0; cycle < 20; ++cycle) {

@@ -63,10 +63,10 @@ private:
     }
 public:
     bool empty() const { return pending_.empty(); }
-    const std::vector<Update>& pending() const { return pending_; }
+    void prepare(size_t count) { pending_.reserve(count); }
     bool stage(const int32_t* res, size_t count, size_t in, size_t out, int32_t slot, bool safe) {
         const Update x{in, out, slot};
-        if (!safe || !matches(x, res, count)) return false;
+        if (!safe || pending_.size() == pending_.capacity() || !matches(x, res, count)) return false;
         for (const auto& p : pending_)
             if (p.slot == slot || p.in == in || p.out == out || p.in == out || p.out == in) return false;
         pending_.push_back(x);
