@@ -753,6 +753,16 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     bool auto_pool = pool_pick.choice == NumaPoolChoice::Auto;   // the split without STRATA_NUMA_SPLIT: only if it can run
     bool env_off = !auto_pool && (env == nullptr || *env == '\0' || std::strcmp(env, "0") == 0);
     bool env_known = auto_pool || (!env_off && (std::strcmp(env, "1") == 0 || std::strcmp(env, "test") == 0));
+    const auto env_one = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v && std::strcmp(v, "1") == 0;
+    };
+    if (env_one("STRATA_POOL_READY")) ready_ = std::make_unique<ReadyExpertDag>();
+    ready_host_ = host_works_;
+    if (const char* v = std::getenv("STRATA_POOL_READY_HOST")) {
+        if (std::strcmp(v, "1") == 0) ready_host_ = true;
+        else if (std::strcmp(v, "0") == 0) ready_host_ = false;
+    }
     const PoolPlanInput plan_in = pool_plan_input(topo_);
     const PoolPlan wplan = plan_pool_workers(plan_in);
     // --pool-cores (experimental, off by default): the person's own list of logical processors for the workers.  The plan above
@@ -773,6 +783,73 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
             explicit_cores_ = true;
         }
     }
+    // Opt-in Arrow Lake plan: only validated complete L2-sharing clusters.
+    // Explicit worker order is preserved; incompatible CLI plans fall back unchanged.
+#if defined(__linux__)
+    if (env_one("STRATA_POOL_CLUSTER_GATE")) {
+        if (ready_ && ready_host_ && pin && env_off && affinity_ != PoolAffinity::PCores &&
+            topo_.p_cores == 8 && topo_.p_threads == 8 && (topo_.cpu_quota == 0 || topo_.cpu_quota >= 8)) {
+            const auto p = read_cluster_list("/sys/devices/cpu_core/cpus");
+            const auto e = read_cluster_list("/sys/devices/cpu_atom/cpus");
+            std::vector<std::vector<int>> groups;
+            if (cluster_contains(p, topo_.host_core) && arrow_clusters(p, e, [](int cpu) {
+                    return read_cluster_list("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+                                             "/cache/index2/shared_cpu_list");
+                }, groups)) {
+                std::vector<int> cores;
+                std::vector<std::vector<int>> eligible;
+                bool valid = true;
+                for (int cpu : p) if (cpu != topo_.host_core) {
+                    if (!cluster_contains(topo_.worker_cores, cpu)) valid = false;
+                    else cores.push_back(cpu);
+                }
+                for (const auto& group : groups) {
+                    int count = 0;
+                    for (int cpu : group) if (cluster_contains(topo_.worker_cores, cpu)) ++count;
+                    if (count == 4) eligible.push_back(group);
+                    else if (count && explicit_cores_) valid = false;
+                }
+                int want = (int)std::min<size_t>(3, eligible.size());
+                if (explicit_cores_ && eligible.size() > 3) valid = false;
+                if (n_workers > 0) {
+                    if (n_workers < 7 || (n_workers - 7) % 4 || n_workers > 7 + 4*want) valid = false;
+                    else want = (n_workers - 7)/4;
+                }
+                if (topo_.cpu_quota > 0 && topo_.cpu_quota < 8 + 4*want) valid = false;
+                if (valid) {
+                    for (int g = 0; g < want; ++g)
+                        cores.insert(cores.end(), eligible[g].begin(), eligible[g].end());
+                    if (explicit_cores_) {
+                        if (cores.size() != topo_.worker_cores.size()) valid = false;
+                        else for (int cpu : topo_.worker_cores) if (!cluster_contains(cores,cpu)) valid = false;
+                        if (valid) cores = topo_.worker_cores;
+                    }
+                    if (valid) {
+                        cluster_on_ = true;
+                        cluster_max_ = want;
+                        topo_.worker_cores = cores;
+                        topo_.worker_package.assign(cores.size(), topo_.host_package);
+                        n_workers = (int)cores.size();
+                        ready_group_.assign(cores.size(), 0);
+                        for (size_t i = 0; i < cores.size(); ++i)
+                            for (int g = 0; g < want; ++g)
+                                if (cluster_contains(eligible[g], cores[i])) ready_group_[i] = g+1;
+                        if (const char* v = std::getenv("STRATA_POOL_CLUSTER_GRADE")) {
+                            if (v[0] >= '0' && v[0] <= '3' && v[1] == '\0') cluster_fixed_ = v[0]-'0';
+                            else std::fprintf(stderr, "strata: invalid STRATA_POOL_CLUSTER_GRADE (use 0..3), automatic\n");
+                        }
+                        std::fprintf(stderr, "strata: cluster gate G0..G%d, host CPU %d; worker CPU:group",
+                                     cluster_max_, topo_.host_core);
+                        for (size_t i = 0; i < cores.size(); ++i)
+                            std::fprintf(stderr, " %d:%d", cores[i], ready_group_[i]);
+                        std::fprintf(stderr, "\n");
+                    }
+                }
+            }
+        }
+        if (!cluster_on_) std::fprintf(stderr, "strata: cluster gate unavailable; retaining original placement\n");
+    }
+#endif
     // the split needs workers on both nodes: its cores are taken round-robin over the nodes (the packages when a core's node
     // is unknown), so any count under the core count (the default or a configured one) spans them evenly (one node: the order
     // is kept)
@@ -923,7 +1000,11 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) topo_.worker_cores.size() ? topo_.worker_cores[(size_t) i] : -1) : -1;
         threads_.emplace_back([this, i, core] {
-            strata::platform::name_this_thread("strata-pool", i);
+            if (cluster_on_) {
+                char name[16];
+                std::snprintf(name, sizeof name, "strata-%c%02d", ready_group_[(size_t)i] ? 'e' : 'p', core);
+                strata::platform::name_this_thread(name);
+            } else strata::platform::name_this_thread("strata-pool", i);
             strata::aux_cpus::note_owned_thread();   // --aux-cpus never moves a worker
             // a failed pin only costs locality under the split: the worker keeps the slice it was given
             if (!pin_this_thread(core, i) && core >= 0 && numa_n_ > 0)
@@ -1018,6 +1099,7 @@ void ExpertPool::worker(int id) {
 #endif
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
+            if (!cluster_on_ || ready_group_[(size_t)id] <= ready_park_grade_.load(std::memory_order_relaxed)) {
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
             if (um != 0) {   // STRATA_POOL_UMWAIT: wake on the publish's write to epoch_, or after `um` cycles
                 _umonitor((void*) &epoch_);
@@ -1033,6 +1115,7 @@ void ExpertPool::worker(int id) {
                 if ((++spins & 1023u) != 0) continue;
             }
             if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_) continue;
+            }
             std::unique_lock<std::mutex> lk(sleep_mu_);
             wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
             sleepers_.fetch_add(1, std::memory_order_seq_cst);
@@ -1045,8 +1128,6 @@ void ExpertPool::worker(int id) {
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
         seen = epoch_.load(std::memory_order_acquire);
-        if (diag_pool_on() && mode_ >= 5)
-            dg_w_[(size_t) id].wake.fetch_add(now_ns() - dg_pub_ns_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         parked_of(id).fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
 
         // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more.
@@ -1196,6 +1277,7 @@ void ExpertPool::wait_done(int n) {
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     const int s = numa_n_ == 0 ? 0 : id >= 0 ? wslice_[(size_t) id] : hslice_;
+    bool first_claim = true;
     for (;;) {
         // STRATA_NUMA_SPLIT: a mode-5/6 batch lives on the slice heads, any other on `head_`; the epoch tag makes the
         // other family's claim fail, so `mode_` is never read before a claim has succeeded (pool.hpp)
@@ -1206,6 +1288,9 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         const uint32_t i = (uint32_t) ci;
         const bool dg_task = diag_pool_on() && mode_ >= 5;
         const int64_t dg_t0 = dg_task ? now_ns() : 0;
+        if (first_claim && dg_task && id >= 0)
+            dg_w_[(size_t)id].wake.fetch_add(dg_t0 - dg_pub_ns_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        first_claim = false;
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
         if (mode_ == 0) {
@@ -1221,6 +1306,16 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
         } else if (mode_ == 8) {
             range_fn_(range_ctx_, (int) i);
+        } else if (mode_ == 9) {
+            // A head ticket admits a participant, not a dependent task. The
+            // inactive workers may consume at most one ticket each; active
+            // workers drain the DAG and any residual tickets before re-parking.
+            const int group = cluster_on_ && id >= 0 ? ready_group_[(size_t)id] : 0;
+            if (group > ready_grade_) {
+                done_.fetch_add(1, std::memory_order_release);
+                break;
+            }
+            ready_drain(group);
         } else if (mode_ == 7) {
             dep_task((int) i);   // BW-G: the one-batch layer call (STRATA_POOL_DEP)
         } else if (mode_ >= 5) {
@@ -1316,7 +1411,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
 }
 
 // BW-G: task i of a mode-7 batch (see DepExpert in pool.hpp): i < nb * k_gu = gate/up rows, then down rows.
-void ExpertPool::dep_task(int i) {
+void ExpertPool::dep_task(int i, bool ready) {
     const NativeFmt& f = *nfmt_;
     const int ngu = dep_nb_ * dep_k_gu_;
     if (i < ngu) {
@@ -1331,20 +1426,22 @@ void ExpertPool::dep_task(int i) {
             native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
         else
             native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-        dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);   // the rows above are visible to whoever sees the count reach 0
+        if (!ready) dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);   // the rows above are visible to whoever sees the count reach 0
         return;
     }
     const int j = i - ngu;
     const int e = j / dep_k_dn_, p = j % dep_k_dn_;
     DepExpert& d = dep_[(size_t) e];
-    while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
-    int expect = 0;
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
-        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
-        d.quant.store(2, std::memory_order_release);
-    } else {
-        while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
+    if (!ready) {  // legacy A/B path only; mode 9 never enters either wait
+        while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();
+        int expect = 0;
+        if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
+            for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+            d.quant.store(2, std::memory_order_release);
+        } else {
+            while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
+        }
     }
     const int h = (int) f.n_embd;
     const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
@@ -1355,6 +1452,20 @@ void ExpertPool::dep_task(int i) {
         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     else
         native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+}
+
+void ExpertPool::ready_drain(int home) {
+    ReadyExpertDag::Task task;
+    while (ready_->take(home, task)) {
+        if (task.kind == ReadyExpertDag::Kind::Gu)
+            dep_task(task.expert * dep_k_gu_ + task.part, true);
+        else if (task.kind == ReadyExpertDag::Kind::Quant) {
+            SplitBufMulti& sb = split_multi_[(size_t)task.expert];
+            for (int t = 0; t < mjobs_[task.expert].nt; ++t) native_quant_h(*nfmt_, sb.ff[t], sb.hq[t]);
+        } else
+            dep_task(dep_nb_ * dep_k_gu_ + task.expert * dep_k_dn_ + task.part, true);
+        ready_->finish(task);
+    }
 }
 
 void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
@@ -1369,15 +1480,16 @@ void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks) {
-    const bool dg = diag_pool_on() && (mode == 5 || mode == 6 || mode == 7);
+    const bool dg = diag_pool_on() && (mode == 5 || mode == 6 || mode == 7 || mode == 9);
     const int64_t dg_a = dg ? now_ns() : 0;
     wait_parked("before a phase");
     const int64_t dg_b = dg ? now_ns() : 0;
     mode_ = mode;
+    if (cluster_on_) ready_park_grade_.store(mode == 9 ? ready_grade_ : cluster_max_, std::memory_order_relaxed);
     njobs_ = n_tasks;
     if (dg) dg_pub_ns_.store(now_ns(), std::memory_order_relaxed);   // before the publish: the workers' wake starts here
     const uint32_t e = begin_batch(n_tasks);
-    if (host_works_) drain(-1, host_scratch_, e);
+    if (mode == 9 ? ready_host_ : host_works_) drain(-1, host_scratch_, e);
     wait_done(n_tasks);
     const int64_t dg_c = dg ? now_ns() : 0;
     wait_parked("after a phase");
@@ -1462,12 +1574,39 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
+    if (cluster_on_) strata::platform::name_this_thread("strata-doorbell");
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         mjobs_ = jobs + b0;
         nfmt_ = &f;
         narithmetic_ = arithmetic;
+        if (ready_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
+            double bytes = 0, weighted = 0;
+            for (int e = 0; e < nb; ++e) {
+                const NativeFmt& ef = mjobs_[e].fmt ? *mjobs_[e].fmt : f;
+                const double b = 2.0 * ef.gu_row * ef.n_ff + (double)ef.d_row * ef.n_embd +
+                                 (ef.tail_off ? kNvfp4Tail : 0);
+                bytes += b;
+                weighted += b * mjobs_[e].nt;
+            }
+            const double meff = bytes > 0 ? weighted / bytes : 1;
+            ready_grade_ = cluster_on_ ? cluster_gate_.choose(meff, bytes, cluster_max_, cluster_fixed_) : 0;
+            const int threads = cluster_on_ ? 8 + 4*ready_grade_ : n_ + (ready_host_ ? 1 : 0);
+            // Fine-grained disjoint rows throughout; no change to a row's arithmetic.
+            const int tiles = tasks_ ? tasks_ : 6*threads;
+            dep_nb_ = nb;
+            dep_k_gu_ = std::max(1, std::min((int)f.n_ff, (tiles + nb - 1)/nb));
+            dep_k_dn_ = std::max(1, std::min((int)f.n_embd, (tiles + nb - 1)/nb));
+            ready_->reset(nb, dep_k_gu_, dep_k_dn_, ready_grade_+1);
+            const auto a = std::chrono::steady_clock::now();
+            run_phase(9, n_+1);
+            const auto b = std::chrono::steady_clock::now();
+            if (cluster_on_) cluster_gate_.observe(meff, bytes, std::chrono::duration<double,std::nano>(b-a).count());
+            ms_multi_gu += std::chrono::duration<double, std::milli>(b-a).count();
+            if (diag_pool_on()) ++dg_batches_;
+            continue;
+        }
         if (dep_on_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
             // BW-G (STRATA_POOL_DEP=1): the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
             const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
