@@ -3074,7 +3074,11 @@ bool Verifier::capture(int T, std::string& err) {
 #endif
     std::string rerr;
     const bool ok = record_window(T, cs_, rerr);
-    fuzzy_bitplane_[ar_off_ ? 1 : 0][sel_long_][T] = head_bitplane_used_;
+    static const bool fuzzy_requested = [] {
+        const char* e = std::getenv("STRATA_FUZZY_VERIFY");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    if (fuzzy_requested) fuzzy_bitplane_[ar_off_ ? 1 : 0][sel_long_][T] = head_bitplane_used_;
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {

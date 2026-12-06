@@ -1577,12 +1577,13 @@ struct Drive {
 
 // Request-local experiments. The guard is loaded once for the target vocabulary.
 struct SpecExperiment {
-    static const strata::spec::FuzzyGuard& guard(size_t vocab) {
-        static const auto table = [vocab] {
+    static const strata::spec::FuzzyGuard& guard(size_t vocab, const std::vector<int64_t>* exact_ids=nullptr) {
+        static const auto table = [vocab, exact_ids] {
             strata::spec::FuzzyGuard t;
             if (strata::spec::fuzzy_config_from_env().enabled &&
                 !t.load(std::getenv("STRATA_FUZZY_GUARD_PATH"), vocab, std::getenv("STRATA_FUZZY_TOKENIZER_SHA256")))
                 std::fprintf(stderr, "strata: fuzzy verify disabled: missing/invalid target vocabulary guard\n");
+            if (exact_ids) for (int64_t id : *exact_ids) t.force_exact(id);
             return t;
         }();
         return table;
@@ -1590,8 +1591,9 @@ struct SpecExperiment {
     strata::spec::FuzzyConfig fuzzy;
     const strata::spec::FuzzyGuard* table = nullptr;
     strata::spec::AdaptiveConfig cfg;
-    strata::spec::AdaptiveWindow adaptive;
+    std::optional<strata::spec::AdaptiveWindow> adaptive;
     strata::spec::AcceptanceCounts counts;
+    uint64_t suffix_accepted_tokens=0, chain_accepted_tokens=0;
     std::vector<float> logits;
     bool on;
     static strata::spec::AdaptiveConfig config(bool eligible) {
@@ -1604,11 +1606,13 @@ struct SpecExperiment {
     }
     SpecExperiment(bool eligible, bool greedy, size_t vocab, int cap)
         : fuzzy(fuzzy_config(eligible, greedy, vocab)), table(fuzzy.enabled ? &guard(vocab) : nullptr),
-          cfg(config(eligible)), adaptive(cfg, cap, 4, fuzzy.enabled), on(cfg.enabled || fuzzy.enabled) {}
+          cfg(config(eligible)), on(cfg.enabled || fuzzy.enabled) {
+        if (cfg.enabled) adaptive.emplace(cfg, cap, 4, fuzzy.enabled);
+    }
     int width(int cap, int legacy) {
         if (!cfg.enabled) return legacy;
-        adaptive.reduce_cap(cap);
-        return adaptive.width(cap);
+        adaptive->reduce_cap(cap);
+        return adaptive->width(cap);
     }
     void begin(strata::core::ExpertDispatch& d) {
         if (!cfg.enabled) return;
@@ -1647,6 +1651,7 @@ struct SpecExperiment {
         counts.fuzzy_accepted_tokens += r.neural_fuzzy;
         r.suffix_accepted = suffix ? kept : 0;
         r.chain_accepted = suffix ? 0 : std::max(0, kept - neural);
+        suffix_accepted_tokens += r.suffix_accepted; chain_accepted_tokens += r.chain_accepted;
         r.committed = emitted; r.ms = ms;
         r.miss_bytes = d.spec_miss_bytes; r.misses = d.spec_misses;
         r.expert_entries = d.spec_entries; r.expert_union = d.spec_union;
@@ -1654,15 +1659,17 @@ struct SpecExperiment {
         // or train on a window that has no measured routing entries.
         r.pure_neural = pure && d.spec_entries != 0; r.complete = true;
         r.fuzzy_policy_active = fuzzy.enabled;
-        if (cfg.enabled) adaptive.observe(r);
+        if (cfg.enabled) adaptive->observe(r);
     }
     void report() const {
         if (!on) return;
         std::fprintf(stderr, "strata spec: exact_accepted_tokens=%llu fuzzy_accepted_tokens=%llu fuzzy_enabled=%d\n",
                      (unsigned long long)counts.exact_accepted_tokens, (unsigned long long)counts.fuzzy_accepted_tokens, fuzzy.enabled ? 1 : 0);
+        std::fprintf(stderr, "strata spec: suffix_accepted_tokens=%llu chain_accepted_tokens=%llu\n",
+                     (unsigned long long)suffix_accepted_tokens, (unsigned long long)chain_accepted_tokens);
         if (!cfg.enabled) return;
         for (int k : {2,3,4,6}) {
-            const auto s = adaptive.stats(k);
+            const auto s = adaptive->stats(k);
             if (s.n) std::fprintf(stderr, "strata adapt spec: T=%d n=%d committed=%llu tps=%.3f p95_ms=%.3f p99_ms=%.3f misses=%llu miss_bytes=%llu reuse=%.4f score=%.3f\n",
                  k,s.n,(unsigned long long)s.committed,s.tps,s.p95_ms,s.p99_ms,(unsigned long long)s.misses,(unsigned long long)s.miss_bytes,s.reuse,s.score);
         }
@@ -8297,6 +8304,8 @@ int main(int argc, char** argv) {
     const strata::core::WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
+    if (strata::spec::experiment_env::on("STRATA_FUZZY_VERIFY"))
+        (void) SpecExperiment::guard((size_t)n_vocab, &o.eos_ids);
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -23090,6 +23099,9 @@ int main(int argc, char** argv) {
                 if (gated_proposal && !eos && !initial_round && timed_round)   // after the next draft: its counters too
                     source_policy.defer_cost(std::max<int64_t>(p + T - 1, p + a + 1 + S_mtp), T,
                                              std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                if (spec_ex.cfg.enabled && timed_round && !ver.wait_commit(err)) {
+                    std::printf("ERR %s\n", err.c_str()); return 1;
+                }
                 if (spec_ex.on && timed_round && !merged)
                     spec_ex.settle(drive.d, T, T_mtp, a, (int)(produced_n - spec_produced), from_sfx, spec_pure, fuzzy_mask,
                                    spec_ex.cfg.enabled ? std::chrono::duration<double,std::milli>(Clock::now()-spec_start).count() : 0.0);
@@ -25128,6 +25140,9 @@ int main(int argc, char** argv) {
             }
             if (eos) {
                 if (adapt_thr.joinable()) adapt_thr.join();
+                if (spec_ex.cfg.enabled && timed_round && !ver.wait_commit(err)) {
+                    std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1;
+                }
                 const double last_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 total_ms += last_ms;
                 if (spec_ex.on && timed_round)
@@ -25145,6 +25160,9 @@ int main(int argc, char** argv) {
             }
             x = outv[(size_t) a];
             p += a + 1;
+            if (spec_ex.cfg.enabled && timed_round && !ver.wait_commit(err)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1;
+            }
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
             if (spec_ex.on && timed_round)

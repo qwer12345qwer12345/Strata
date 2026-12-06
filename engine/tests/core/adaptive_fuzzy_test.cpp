@@ -22,7 +22,38 @@ int main(){
     std::vector<std::string> words={"hello"," world","42","(","+","  word","\n","return","while","'",";","there","other","<eos>","中文","\tword","also"};
     FuzzyGuard g(words);assert(g.safe(0)&&g.safe(1)&&g.safe(11));for(int i:{2,3,4,5,6,7,8,9,10,13,15})assert(!g.safe(i));
     assert(g.safe(14)&&!g.safe(14,false));
-    for(const auto* p:{"（","）","【","】","｛","｝","；","：","中文1","中文\\n","中文＋","１２"}) assert(!fuzzy_piece_kind(p));
+    for(const auto* p:{"（","）","【","】","｛","｝","；","：","中文1","中文\n","中文＋","１２"}) assert(!fuzzy_piece_kind(p));
+    assert(!fuzzy_piece_kind("\xF0\x84\xB8\x80")); // overlong UTF-8 for U+4e00
+    FuzzyGuard chinese({"中文","汉语","世界","这里","自然","（）"});
+    FuzzyConfig chinese_cfg; chinese_cfg.enabled=true;
+    const float chinese_logits[]={1,.9f,.8f,.7f,.4f,-10};
+    assert(judge(chinese_cfg,chinese,1,0,chinese_logits,6)==Verdict::fuzzy);
+    chinese_cfg.allow_cjk=false;
+    assert(judge(chinese_cfg,chinese,1,0,chinese_logits,6)==Verdict::reject);
+    chinese.force_exact(1); assert(!chinese.safe(1));
+
+    // Loader rejects a wrong identity, length, flag, truncated or trailing payload.
+    const char* guard_path="adaptive_fuzzy_guard_test.bin";
+    std::array<uint8_t,47> fixture{};
+    std::memcpy(fixture.data(),"STFUZ001",8); fixture[8]=3;
+    for(size_t i=12;i<44;++i) fixture[i]=0xaa;
+    fixture[44]=1; fixture[45]=2;
+    auto write_guard=[&](size_t n,bool trailing=false) {
+        auto* fp=std::fopen(guard_path,"wb"); assert(fp);
+        assert(std::fwrite(fixture.data(),1,n,fp)==n);
+        if(trailing) assert(std::fputc(0,fp)!=EOF);
+        assert(std::fclose(fp)==0);
+    };
+    FuzzyGuard loaded; const std::string expected(64,'a');
+    write_guard(fixture.size());
+    assert(loaded.load(guard_path,3,expected.c_str())&&loaded.safe(0)&&loaded.safe(1)&&!loaded.safe(2));
+    assert(!loaded.load(guard_path,4)&&loaded.size()==0);
+    assert(!loaded.load(guard_path,3,"wrong")&&loaded.size()==0);
+    write_guard(fixture.size()-1); assert(!loaded.load(guard_path,3));
+    write_guard(fixture.size(),true); assert(!loaded.load(guard_path,3));
+    fixture[46]=3;write_guard(fixture.size());assert(!loaded.load(guard_path,3));
+    fixture[0]=0;write_guard(fixture.size());assert(!loaded.load(guard_path,3));
+    assert(std::remove(guard_path)==0);
     FuzzyConfig f;std::vector<float> l(words.size(),-10);l[0]=1;l[1]=.8f;l[11]=.7f;l[12]=.6f;l[16]=.5f;
     for(int d=0;d<(int)words.size();++d)for(int t=0;t<(int)words.size();++t)assert(judge(f,g,d,t,nullptr,0)==(d==t?Verdict::exact:Verdict::reject));
     f.enabled=true;assert(judge(f,g,1,0,l.data(),l.size())==Verdict::fuzzy);assert(judge(f,g,16,0,l.data(),l.size())==Verdict::reject);

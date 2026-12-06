@@ -39,7 +39,7 @@ inline uint8_t fuzzy_piece_kind(std::string_view piece) {
             if((v&0xc0)!=0x80) {han=false;break;}
             cp=(cp<<6)|(v&63);
         }
-        if(!han || !((cp>=0x3400&&cp<=0x4dbf)||(cp>=0x4e00&&cp<=0x9fff)||
+        if(!han || (more==3&&cp<0x10000) || !((cp>=0x3400&&cp<=0x4dbf)||(cp>=0x4e00&&cp<=0x9fff)||
                       (cp>=0x20000&&cp<=0x2ebef)||(cp>=0x30000&&cp<=0x323af))) {han=false;break;}
     }
     if(han) return 2;
@@ -84,6 +84,7 @@ public:
         if(!special.empty()&&special.size()!=decoded.size()) return;
         for(size_t i=0;i<decoded.size();++i) safe_[i]=(special.empty()||!special[i]) ? fuzzy_piece_kind(decoded[i]) : 0;
     }
+    void force_exact(int64_t id) { if(id>=0&&static_cast<uint64_t>(id)<safe_.size()) safe_[static_cast<size_t>(id)]=0; }
     bool safe(int id,bool allow_cjk=true) const {return id>=0 && static_cast<size_t>(id)<safe_.size() && (safe_[id]==1||(allow_cjk&&safe_[id]==2));}
     size_t size() const {return safe_.size();}
 };

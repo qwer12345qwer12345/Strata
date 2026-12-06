@@ -38,7 +38,7 @@ def contains_type(obj, name):
         return any(contains_type(v,name) for v in obj)
     return False
 
-def build(raw):
+def build(raw, vocab_size=None, allow_cjk=True):
     obj = json.loads(raw)
     model = obj["model"]
     vocab = model["vocab"]
@@ -52,6 +52,10 @@ def build(raw):
     if len(set(vocab.values())) != len(vocab):
         raise ValueError("duplicate model IDs")
     size = max(ids) + 1
+    if vocab_size is not None:
+        if vocab_size < size:
+            raise ValueError("target vocabulary is smaller than tokenizer IDs")
+        size = vocab_size
     if size > 10000000:
         raise ValueError("vocabulary exceeds safety limit")
     table = bytearray(size)
@@ -73,7 +77,25 @@ def build(raw):
         table[i] = kind(piece)
     for t in added:  # added and special IDs are always exact-only
         table[t["id"]] = 0
-    if os.environ.get("STRATA_FUZZY_ALLOW_CJK","1") == "0":
+    unk = model.get("unk_token")
+    if unk in vocab:
+        table[vocab[unk]] = 0
+    def protect_specials(node):
+        if isinstance(node, dict):
+            special = node.get("special_tokens")
+            if isinstance(special, dict):
+                for item in special.values():
+                    if isinstance(item, dict):
+                        for i in item.get("ids", []):
+                            if type(i) is int and 0 <= i < size:
+                                table[i] = 0
+            for v in node.values():
+                protect_specials(v)
+        elif isinstance(node, list):
+            for v in node:
+                protect_specials(v)
+    protect_specials(obj.get("post_processor"))
+    if not allow_cjk:
         table = bytearray(b if b != 2 else 0 for b in table)
     return MAGIC + struct.pack("<I",size) + hashlib.sha256(raw).digest() + table
 
@@ -84,6 +106,10 @@ def self_test():
     assert out[:8] == MAGIC and struct.unpack("<I",out[8:12])[0] == len(tokens)
     assert out[12:44] == hashlib.sha256(raw).digest()
     assert list(out[44:]) == [1,0,2,0,0,0,2,0,0,0]
+    assert list(build(raw,12,False)[44:]) == [1,0,0,0,0,0,0,0,0,0,0,0]
+    for piece in ["（","）","【","】","｛","｝","；","：",'"',"'", "中文1","中文\n","中文＋","１２"]:
+        assert kind(piece) == 0
+    assert kind("汉语") == 2 and kind("世界") == 2
     inv = {v:k for k,v in byte_decoder().items()}
     encoded = "".join(inv[b] for b in "中文".encode())
     raw = json.dumps({"model":{"type":"BPE","vocab":{encoded:0}},"decoder":{"type":"ByteLevel"}}).encode()
@@ -95,13 +121,14 @@ def main():
     p.add_argument("tokenizer",nargs="?",type=Path)
     p.add_argument("output",nargs="?",type=Path)
     p.add_argument("--self-test",action="store_true")
+    p.add_argument("--vocab-size",type=int,help="target output head size; pad unused IDs as exact-only")
     a = p.parse_args()
     if a.self_test:
         self_test()
         return
     if a.tokenizer is None or a.output is None:
         p.error("tokenizer.json and output are required")
-    result = build(a.tokenizer.read_bytes())
+    result = build(a.tokenizer.read_bytes(),a.vocab_size,os.environ.get("STRATA_FUZZY_ALLOW_CJK","1") != "0")
     a.output.write_bytes(result)
     print("vocab_size=%d tokenizer_sha256=%s ascii=%d cjk=%d" % (len(result)-44,result[12:44].hex(),result[44:].count(1),result[44:].count(2)))
 
