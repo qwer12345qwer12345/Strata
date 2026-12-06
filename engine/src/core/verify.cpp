@@ -3770,6 +3770,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int G = groups_[T] > 0 ? groups_[T] : 1;
+    sink_.fetch_overwrite_safe = G == 1 && !device_plan_ && !sink_.device_hits_only;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
     const int64_t steps = (le_ - lb_) * G;
     if (ar_on() && !test_stall) {
@@ -4186,16 +4187,25 @@ bool Verifier::fetch_copyback(void* ctx, const uint8_t* const* src, uint8_t* con
     Verifier* v = (Verifier*) ctx;
     if (n <= 0) return true;
     const OnDevice on_device(v->device_);
+    FetchWindowDiag* diag = v->sink_.fetch_diag;
+    auto sync = [&]() {
+        if (diag == nullptr) return cudaStreamSynchronize(v->copy_);
+        const auto start = diag->start();
+        const cudaError_t result = cudaStreamSynchronize(v->copy_);
+        diag->elapsed(diag->copyback_sync_ns, start);
+        return result;
+    };
     for (int i = 0; i < n; ++i) {
         if (src[i] == nullptr || dst[i] == nullptr ||
             cudaMemcpyAsync(dst[i], src[i], bytes, cudaMemcpyDeviceToHost, v->copy_) != cudaSuccess) {
             (void) cudaGetLastError();
             // Earlier entries may already be in flight.  Do not let a later fetch reuse their buffers.
-            (void) cudaStreamSynchronize(v->copy_);
+            (void) sync();
             return false;
         }
+        if (diag != nullptr) diag->copyback_bytes += bytes;
     }
-    return cudaStreamSynchronize(v->copy_) == cudaSuccess;
+    return sync() == cudaSuccess;
 }
 
 void Verifier::publish_plan(void* ctx) {
