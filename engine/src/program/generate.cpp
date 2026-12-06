@@ -145,6 +145,8 @@
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_vocab.hpp"
 #include "strata/spec/window_rule.hpp"
+#include "strata/spec/adaptive_window.hpp"
+#include "strata/spec/fuzzy_verify.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/spec_start.hpp"
@@ -1571,6 +1573,100 @@ struct Drive {
     // G3: (48 ×512 ×u16=48KB), opt-in via STRATA_G3_HIST=1
     uint16_t route_hist[48][512] = {};
     bool g3_hist = false;
+};
+
+// Request-local experiments. The guard is loaded once for the target vocabulary.
+struct SpecExperiment {
+    static const strata::spec::FuzzyGuard& guard(size_t vocab) {
+        static const auto table = [vocab] {
+            strata::spec::FuzzyGuard t;
+            if (strata::spec::fuzzy_config_from_env().enabled &&
+                !t.load(std::getenv("STRATA_FUZZY_GUARD_PATH"), vocab, std::getenv("STRATA_FUZZY_TOKENIZER_SHA256")))
+                std::fprintf(stderr, "strata: fuzzy verify disabled: missing/invalid target vocabulary guard\n");
+            return t;
+        }();
+        return table;
+    }
+    strata::spec::FuzzyConfig fuzzy;
+    const strata::spec::FuzzyGuard* table = nullptr;
+    strata::spec::AdaptiveConfig cfg;
+    strata::spec::AdaptiveWindow adaptive;
+    strata::spec::AcceptanceCounts counts;
+    std::vector<float> logits;
+    bool on;
+    static strata::spec::AdaptiveConfig config(bool eligible) {
+        auto c = strata::spec::adaptive_config_from_env(); c.enabled &= eligible; return c;
+    }
+    static strata::spec::FuzzyConfig fuzzy_config(bool eligible, bool greedy, size_t vocab) {
+        auto c = strata::spec::fuzzy_config_from_env();
+        c.enabled = c.enabled && eligible && greedy && guard(vocab).size() == vocab && vocab != 0;
+        return c;
+    }
+    SpecExperiment(bool eligible, bool greedy, size_t vocab, int cap)
+        : fuzzy(fuzzy_config(eligible, greedy, vocab)), table(fuzzy.enabled ? &guard(vocab) : nullptr),
+          cfg(config(eligible)), adaptive(cfg, cap, 4, fuzzy.enabled), on(cfg.enabled || fuzzy.enabled) {}
+    int width(int cap, int legacy) {
+        if (!cfg.enabled) return legacy;
+        adaptive.reduce_cap(cap);
+        return adaptive.width(cap);
+    }
+    void begin(strata::core::ExpertDispatch& d) {
+        if (!cfg.enabled) return;
+        d.spec_misses = d.spec_miss_bytes = d.spec_entries = d.spec_union = 0;
+        d.spec_measure = true;
+    }
+    void end(strata::core::ExpertDispatch& d) { if (cfg.enabled) d.spec_measure = false; }
+    int extend(strata::core::Verifier& ver, int a, int T, const int32_t* window, int32_t* out,
+               bool pure, uint32_t& mask) {
+        if (!fuzzy.enabled || !pure) return a;
+        bool materialized = false;
+        while (a < T - 1) {
+            const int draft = window[a+1], target = out[a];
+            if (draft != target) {
+                if (!table->safe(draft, fuzzy.allow_cjk) || !table->safe(target, fuzzy.allow_cjk)) break;
+                logits.resize(table->size());
+                if (!ver.copy_fuzzy_logits(a, logits.data(), materialized) ||
+                    strata::spec::judge(fuzzy, *table, draft, target, logits.data(), logits.size()) != strata::spec::Verdict::fuzzy) break;
+                out[a] = draft;
+                mask |= uint32_t(1) << a;
+            }
+            ++a;
+        }
+        return a;
+    }
+    void settle(const strata::core::ExpertDispatch& d, int width, int neural_width, int accepted,
+                int emitted, bool suffix, bool pure, uint32_t mask, double ms) {
+        if (!on || emitted <= 0) return;
+        strata::spec::AdaptiveRound r;
+        r.width = width; r.neural_offered = suffix ? 0 : neural_width - 1;
+        const int kept = std::min(accepted, emitted);
+        const int neural = suffix ? 0 : std::min(kept, neural_width - 1);
+        for (int i = 0; i < neural; ++i)
+            if ((mask >> i) & 1u) ++r.neural_fuzzy; else ++r.neural_exact;
+        counts.exact_accepted_tokens += r.neural_exact;
+        counts.fuzzy_accepted_tokens += r.neural_fuzzy;
+        r.suffix_accepted = suffix ? kept : 0;
+        r.chain_accepted = suffix ? 0 : std::max(0, kept - neural);
+        r.committed = emitted; r.ms = ms;
+        r.miss_bytes = d.spec_miss_bytes; r.misses = d.spec_misses;
+        r.expert_entries = d.spec_entries; r.expert_union = d.spec_union;
+        // The all-resident graph has no host routing callback. Do not invent reuse
+        // or train on a window that has no measured routing entries.
+        r.pure_neural = pure && d.spec_entries != 0; r.complete = true;
+        r.fuzzy_policy_active = fuzzy.enabled;
+        if (cfg.enabled) adaptive.observe(r);
+    }
+    void report() const {
+        if (!on) return;
+        std::fprintf(stderr, "strata spec: exact_accepted_tokens=%llu fuzzy_accepted_tokens=%llu fuzzy_enabled=%d\n",
+                     (unsigned long long)counts.exact_accepted_tokens, (unsigned long long)counts.fuzzy_accepted_tokens, fuzzy.enabled ? 1 : 0);
+        if (!cfg.enabled) return;
+        for (int k : {2,3,4,6}) {
+            const auto s = adaptive.stats(k);
+            if (s.n) std::fprintf(stderr, "strata adapt spec: T=%d n=%d committed=%llu tps=%.3f p95_ms=%.3f p99_ms=%.3f misses=%llu miss_bytes=%llu reuse=%.4f score=%.3f\n",
+                 k,s.n,(unsigned long long)s.committed,s.tps,s.p95_ms,s.p99_ms,(unsigned long long)s.misses,(unsigned long long)s.miss_bytes,s.reuse,s.score);
+        }
+    }
 };
 
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
@@ -22442,8 +22538,15 @@ int main(int argc, char** argv) {
 #else
             auto draft_df2 = [&](int) -> bool { return false; };
 #endif
+            SpecExperiment spec_ex(req_df2 && !multi_gpu && !o.spec_split && o.batch == 0 && !pipe &&
+                                   drive.d.remote_count == 0 && fol == nullptr && !gated_proposal,
+                                   (req_sp.greedy || req_sp.temperature <= 0.0f) && hist_n == 0 && req_bias.empty() && req_logprobs < 0,
+                                   (size_t)ver.vocab(), std::min(S_mtp, ver.max_t()));
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
+                const auto spec_start = spec_ex.cfg.enabled ? Clock::now() : Clock::time_point{};
+                const int64_t spec_produced = produced_n;
+                uint32_t fuzzy_mask = 0;
                 int T = 1;
                 policy.set_context(p);
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
@@ -22488,6 +22591,8 @@ int main(int argc, char** argv) {
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                         T = strata::spec::choose_window(wr);
+                        if (!first_window && spec_ex.cfg.enabled)
+                            T = spec_ex.width(std::min(S_mtp, ver.max_t()), T);
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
@@ -22520,7 +22625,7 @@ int main(int argc, char** argv) {
                                 if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
                                 T = t;
                             }
-                        } else if (k == 0 && dc_learning && draft_on && !probabilistic && !trace_nopick) {
+                        } else if (k == 0 && dc_learning && !spec_ex.cfg.enabled && draft_on && !probabilistic && !trace_nopick) {
                             // no proposal at all: a learning stretch may still time a lookup-type window size (every row after the first is filler,
                             // the MTP's own first guess repeated; the verifier rejects them), so that sizes only lookups reach get measured
                             const int s = policy.explore_lookup(std::min<int>(S_look, (int) sbuf.size() + 1));
@@ -22571,7 +22676,7 @@ int main(int argc, char** argv) {
                 // chain is run at another size (the rows past the real drafts are whatever the drafts array holds: valid ids that the verifier rejects);
                 // a deterministic window only, and only the learning stretch (DraftPolicy::explore_window)
                 bool win_forced = false;
-                if (dc_learning && draft_on && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob())) {
+                if (dc_learning && !spec_ex.cfg.enabled && draft_on && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob())) {
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
@@ -22768,7 +22873,10 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
-                if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
+                spec_ex.begin(drive.d);
+                const bool spec_run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                spec_ex.end(drive.d);
+                if (!spec_run_ok || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
@@ -22810,6 +22918,9 @@ int main(int argc, char** argv) {
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                const bool spec_pure = !first_window && !merged && !from_sfx && chain_n == 0 && !win_forced && req_df2;
+                if (spec_ex.fuzzy.enabled && spec_pure)
+                    a = spec_ex.extend(ver, a, T, window.data(), outv.data(), true, fuzzy_mask);
                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
                     for (int i = 0; i <= a; ++i) {
@@ -22979,6 +23090,9 @@ int main(int argc, char** argv) {
                 if (gated_proposal && !eos && !initial_round && timed_round)   // after the next draft: its counters too
                     source_policy.defer_cost(std::max<int64_t>(p + T - 1, p + a + 1 + S_mtp), T,
                                              std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                if (spec_ex.on && timed_round && !merged)
+                    spec_ex.settle(drive.d, T, T_mtp, a, (int)(produced_n - spec_produced), from_sfx, spec_pure, fuzzy_mask,
+                                   spec_ex.cfg.enabled ? std::chrono::duration<double,std::milli>(Clock::now()-spec_start).count() : 0.0);
                 if (df2_trace != nullptr && timed_round) {
                     std::fprintf(df2_trace, "R %lld %d %d %d %.3f %d %d |", (long long) p, T, a, from_sfx ? 1 : 0,
                                  std::chrono::duration<double, std::milli>(Clock::now() - round0).count(), tr_k, tr_match);
@@ -23007,6 +23121,7 @@ int main(int argc, char** argv) {
                 x = outv[(size_t) a];
                 p += a + 1;
             }
+            spec_ex.report();
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
@@ -24775,9 +24890,15 @@ int main(int argc, char** argv) {
             return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
+        SpecExperiment spec_ex(spec_uses_df2 && !multi_gpu && !o.spec_split && drive.d.remote_count == 0 &&
+                               t_cycle.empty() && follow.empty() && o.spec_corrupt <= 0 && !gated_proposal,
+                               (sp.greedy || sp.temperature <= 0.0f) && sp.penalty_last_n == 0,
+                               (size_t)ver.vocab(), std::min(S_mtp, ver.max_t()));
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
+            const size_t spec_produced = produced.size();
+            uint32_t fuzzy_mask = 0;
             bool dfr_lookup = false;
             int dfr_T = 0, dfr_match = 0;
 #if defined(STRATA_HAVE_DFLASH2)
@@ -24821,6 +24942,8 @@ int main(int argc, char** argv) {
                 wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                 T = strata::spec::choose_window(wr);
+                if (!first_window && spec_ex.cfg.enabled)
+                    T = spec_ex.width(std::min({S_mtp, win_cap, ver.max_t()}), T);
             }
             if (first_window) T = 1;
             std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
@@ -24912,7 +25035,10 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
-            if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
+            spec_ex.begin(drive.d);
+            const bool spec_run_ok = ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err);
+            spec_ex.end(drive.d);
+            if (!spec_run_ok) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
                 if (T > 2 && !first_window && !gated_proposal && drive.d.fetch_exchanges.empty() &&
@@ -24956,6 +25082,9 @@ int main(int argc, char** argv) {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+            const bool spec_pure = !first_window && !from_sfx && chain_n == 0 && spec_uses_df2;
+            if (spec_ex.fuzzy.enabled && spec_pure)
+                a = spec_ex.extend(ver, a, T, window.data(), outv.data(), true, fuzzy_mask);
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
             if (first_window) {
                 first_window = false;
@@ -24999,7 +25128,10 @@ int main(int argc, char** argv) {
             }
             if (eos) {
                 if (adapt_thr.joinable()) adapt_thr.join();
-                total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                const double last_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                total_ms += last_ms;
+                if (spec_ex.on && timed_round)
+                    spec_ex.settle(drive.d,T,T_mtp,a,(int)(produced.size()-spec_produced),from_sfx,spec_pure,fuzzy_mask,last_ms);
                 break;
             }
             generation = {};
@@ -25015,6 +25147,8 @@ int main(int argc, char** argv) {
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
+            if (spec_ex.on && timed_round)
+                spec_ex.settle(drive.d,T,T_mtp,a,(int)(produced.size()-spec_produced),from_sfx,spec_pure,fuzzy_mask,round_ms);
             if (gated_proposal && !initial_round) source_policy.observe_committed(from_sfx, from_sfx ? T : std::min(S_mtp, room), a, sfx_match);
             if (gated_proposal && !initial_round && timed_round)   // p has advanced: the window was p - a - 1 ..
                 source_policy.defer_cost(std::max<int64_t>(p - a - 2 + T, p + S_mtp), T, round_ms);
@@ -25039,6 +25173,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        spec_ex.report();
         if (hashes != nullptr) std::fclose(hashes);
         if (spec_trace != nullptr) std::fclose(spec_trace);
         std::printf("%-24s %lld rounds of %d, drafts accepted %lld of %lld (%.3f), %.2f tokens per round\n",

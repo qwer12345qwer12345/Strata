@@ -3074,6 +3074,7 @@ bool Verifier::capture(int T, std::string& err) {
 #endif
     std::string rerr;
     const bool ok = record_window(T, cs_, rerr);
+    fuzzy_bitplane_[ar_off_ ? 1 : 0][sel_long_][T] = head_bitplane_used_;
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
@@ -5628,6 +5629,29 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     for (int t = 0; t < T && nf_row_ < 0; ++t)
         if ((nf_mask_ >> t) & 1u) nf_row_ = t;
     if (nf_row_ >= 0) nf_pos_ = pos_b != nullptr ? pos_b[nf_row_] : last_pos0_ + nf_row_;
+}
+
+bool Verifier::copy_fuzzy_logits(int t, float* host, bool& materialized) {
+#if defined(STRATA_GPU_METAL)
+    (void)t; (void)host; (void)materialized;
+    return false;  // experiment currently on the CUDA/HIP DFlash2 solo engine
+#else
+    if (next_ || last_batch_ || !head_sampling_ || hist_d_ || sampling_.logit_bias ||
+        (!sampling_.greedy && sampling_.temperature > 0.0f) ||
+        t < 0 || t >= last_t_ || last_t_ > strata::kernels::kVerifyLongT || !host || !head_logits_) return false;
+    const OnDevice on_device(device_);
+    if (!materialized && fuzzy_bitplane_[ar_off_ ? 1 : 0][sel_long_][last_t_]) {
+        if (!head_ || !head_->loaded() || !head_mixed_) return false;
+        const bool saved = head_bitplane_used_;
+        head_bitplane_used_ = true;
+        try { ensure_head_logits(last_t_); }
+        catch (...) { head_bitplane_used_ = saved; return false; }
+        head_bitplane_used_ = saved;
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) return false;
+    }
+    materialized = true;
+    return copy_logits(t, host);
+#endif
 }
 
 bool Verifier::copy_logits(int t, float* host) const {
