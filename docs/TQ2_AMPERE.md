@@ -8,9 +8,9 @@ n_embd=2560, n_ff=640, 34 bytes per 128-weight block) on NVIDIA SM86.
 Select SM86 explicitly for this acceptance build:
 
 ~~~sh
-cmake -S engine -B build-tq2-sm86 \\
-  -DSTRATA_ENABLE_CUDA=ON \\
-  -DCMAKE_CUDA_ARCHITECTURES=86 \\
+cmake -S engine -B build-tq2-sm86 \
+  -DSTRATA_ENABLE_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=86 \
   -DSTRATA_BUILD_TESTS=ON
 cmake --build build-tq2-sm86 --target tq2_ampere_bench -j
 ctest --test-dir build-tq2-sm86 -R tq2_ampere_parity --output-on-failure
@@ -55,7 +55,7 @@ The baseline review used the exact production commit 07382b234 (full SHA
 | engine/src/kernels/cuda/iq_kernels.cu:2057, 2154, 2426 | IqGridWords<144,true> is 1024 uint32 words; native_gu_multi_kernel and native_down_multi_kernel are the baseline grouped kernels. | New kernels stage the same TQ lookup table; Down also stages the same four-entry q8_1 tile. |
 | engine/src/kernels/cuda/iq_kernels.cu:4542–4570 | launch_gu<144> selects `native_gu_multi_kernel<144,true,true>` on the default SM86 TQ subwarp path. | STRATA_TQ2_GPU_GU_PAIR is checked before the legacy launcher, with explicit shape/SM/legacy guards and a visible fallback. |
 | engine/src/kernels/cuda/iq_kernels.cu:4623–4636 | launch_down<144> selects `native_down_multi_kernel<144,true,true>` when TQ subwarp/staging is enabled. | STRATA_TQ2_GPU_DOWN_ROWS selects the independent R=2/4 kernel; invalid requests or failed guards are counted and logged. |
-| engine/include/strata/kernels/iq_kernels.hpp:44–69, 85–88 | NativeExpertLayout owns gu_type/d_type, n_embd/n_ff, gu_row/d_row, up_off/down_off, bytes, tail_off, had_block, gu_nib and d_signs; the grouped/scratch/quantizer signatures are unchanged. | Only additive telemetry and kernel-attribute declarations were added; NativeExpertLayout and existing function signatures were not changed. |
+| engine/include/strata/kernels/iq_kernels.hpp:44–69, 85–88 | NativeExpertLayout owns gu_type/d_type, n_embd/n_ff, gu_row/d_row, up_off/down_off, bytes, tail_off, had_block, gu_nib and d_signs; the grouped/scratch/quantizer signatures are unchanged. | Only additive telemetry/resource declarations and a benchmark-only direct Down launcher were added; NativeExpertLayout and existing grouped-kernel, quantizer and scratch-size signatures were not changed. |
 | engine/third_party/ggml/ggml-common-tq.h:18–23 | block_tq2_t is uint16 scale + 32 trellis bytes; static_assert sizeof == 34. | Benchmark validates 34-byte block, 680-byte GU rows and 170-byte Down rows before launching. |
 | engine/CMakeLists.txt:829–831 | Existing native expert benchmark links strata_kernels, strata_kernels_cpu, strata_artifact and the GPU runtime. | New CUDA-only tq2_ampere_bench target follows the same link/include contract and registers tq2_ampere_parity. |
 
