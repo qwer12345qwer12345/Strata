@@ -290,7 +290,7 @@ __global__ void __launch_bounds__(256) tq2_gpu_down_rows_kernel(
 
 int tq2_gpu_gu_pair_mode() {
     const char* v = std::getenv("STRATA_TQ2_GPU_GU_PAIR");
-    if (!v || !v[0] || v[0] == '0') return 0;
+    if (!v || !v[0] || std::strcmp(v, "0") == 0) return 0;
     return std::strcmp(v, "1") == 0 ? 1 : -1;
 }
 int tq2_gpu_down_rows_mode() {
