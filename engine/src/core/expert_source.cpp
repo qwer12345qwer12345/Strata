@@ -5686,6 +5686,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (first_of[i] == i) {
                 distinct[nd++] = i;
                 const int32_t e = ids[i];
+                // Primary VRAM residency, once per distinct expert per physical-layer visit.
+                // Both loop passes are real work; only dampener promotion evidence deduplicates across passes.
+                if (d.fetch_dampener.warmup_enabled() && d.plan->fetch_window_active && e >= 0 && e < d.n_expert)
+                    d.fetch_dampener.observe_residency(d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0);
                 if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
                     !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
             }
