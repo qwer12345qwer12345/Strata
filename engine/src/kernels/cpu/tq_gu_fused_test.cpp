@@ -72,7 +72,7 @@ struct Fixture {
 bool supported(int nt) { return (nt>=1 && nt<=4) || nt==6; }
 
 bool expected_vnni() {
-#if STRATA_AVXVNNI && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#if STRATA_AVXVNNI && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     const char* v=std::getenv("STRATA_TQ_AVXVNNI");
     return cpu_avxvnni_ok() && !(v && v[0]=='0');
 #else
@@ -118,6 +118,17 @@ int parity() {
             if(used) ++native; else ++fallback;
         }
     }
+    // Down is the public tq_rows path, not the fused GU entry, even with
+    // GU_FUSED=1 and WIDE=1. Use the production 640-wide Down geometry.
+    Fixture down(640,8,8,0,false);
+    Outputs ds(8), dv(8);
+    for(int nt=1;nt<=8;++nt) {
+        ds.clear(); dv.clear();
+        tq_rows(TqIsa::scalar,144,down.gate(),down.rb,down.n,down.raw.data(),nt,ds.p.data(),1,8);
+        tq_rows(TqIsa::avx2,144,down.gate(),down.rb,down.n,down.raw.data(),nt,dv.p.data(),1,8);
+        if(!ds.same(dv)) { std::fprintf(stderr,"Down memcmp FAIL nt=%d\n",nt); return 1; }
+    }
+    std::puts("Down scalar/dispatch memcmp PASS: nt=1..8");
     std::printf("GU scalar/dispatch/direct memcmp PASS: %d cases; native fused=%d fallback=%d\n",
                 checks,native,fallback);
     return 0;

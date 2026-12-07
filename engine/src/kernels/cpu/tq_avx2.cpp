@@ -53,7 +53,7 @@ namespace vnni {
 #define STRATA_PAIR_FN
 #endif
 #include "tq_avx2_pair.inl"
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 #include "tq_avx2_gu_fused.inl"
 #endif
 }  // namespace vnni
@@ -259,7 +259,7 @@ void tq_rows_avx2(int kb, const int16_t* table, const uint8_t* w, size_t row_byt
 bool tq_gu_rows_avx2_fused(int kb, const int16_t* table, const uint8_t* gate, const uint8_t* up,
                           size_t row_bytes, int n, const TqAct* const* a, int nt,
                           float* const* gp, float* const* upout, int r0, int r1) {
-#if STRATA_AVXVNNI && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#if STRATA_AVXVNNI && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     if (kb != 8 || n <= 0 || n > kTqMaxN || n % 128 != 0 ||
         row_bytes < (size_t)(n / 128) * 34 || r0 < 0 || r1 <= r0 ||
         !tq_vnni_on()) return false;
@@ -267,19 +267,8 @@ bool tq_gu_rows_avx2_fused(int kb, const int16_t* table, const uint8_t* gate, co
         case 1: vnni::gu_tile<1>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1); return true;
         case 2: vnni::gu_tile<2>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1); return true;
         case 3: vnni::gu_tile<3>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1); return true;
-        case 4:
-#if defined(__clang__)
-            // Clang 17 spills with the four-token tile; two tiles avoid it.
-            vnni::gu_tile<2>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1);
-            vnni::gu_tile<2>(table, gate, up, row_bytes, n, a+2, gp+2, upout+2, r0, r1);
-#else
-            vnni::gu_tile<4>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1);
-#endif
-            return true;
-        case 6:
-            vnni::gu_tile<3>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1);
-            vnni::gu_tile<3>(table, gate, up, row_bytes, n, a+3, gp+3, upout+3, r0, r1);
-            return true;
+        case 4: vnni::gu_tile<4>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1); return true;
+        case 6: vnni::gu_tile<6>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1); return true;
         default: return false;
     }
 #else
