@@ -5974,6 +5974,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
     }
+    // P2: all local GPU/PCIe/Foresight classifications and plan publication are complete.
+    // GPU expert rows are unweighted. Only final CPU rows can be removed. The
+    // mapped weight table is returned before the verifier raises its CPU flag.
+    if (d.plan != nullptr && d.plan->p2_weights != nullptr && d.plan->p2_stats != nullptr &&
+        d.peer == nullptr && d.remote_count == 0) {
+        const auto& cfg = p2::runtime_config();
+        for (int64_t t = 0; t < n_tok; ++t)
+            p2::prune_cpu_row(d.plan->p2_weights + t*k, kind + t*k, (int) k, cfg.miss,
+                              d.plan->p2_protect, *d.plan->p2_stats);
+    }
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN /
     // STRATA_VERIFY_DEVICE_HITS's copy_or_zero_from_mapped copies every row, so there the host still zeroes them
@@ -5987,7 +5997,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     bool any_tail = false;
     for (int64_t i = 0; i < n; ++i) {
         if (kind[i] == -1) any_cpu = true;        // -2: skipped (STRATA_ROUTE_TAIL_SKIP), host zeroes row below
-        else if (kind[i] == -2) any_tail = true;
+        else if (kind[i] == -2 || kind[i] == -3) any_tail = true;
     }
     const bool can_peer_signal = (!any_cpu && !any_tail && gpu_zeroes_hits && d.remote_count == 0 && d.plan != nullptr && d.plan->want_flag > 0);
     const uint32_t peer_want = can_peer_signal ? d.plan->want_flag : 0;
@@ -6099,9 +6109,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.fail_expert = e;
                 return;
             }
-            if (kind[i] == -2) {            // STRATA_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero
+            if (kind[i] == -2 || kind[i] == -3) { // omitted CPU row: never construct or run a job
                 std::memset(row, 0, (size_t) H * sizeof(float));
-                ++d.tail_skipped;
+                if (kind[i] == -2) ++d.tail_skipped;
                 continue;
             }
             if (kind[i] >= 0) {             // CUDA0, PCIe, or a remote/peer result staged into this row below
