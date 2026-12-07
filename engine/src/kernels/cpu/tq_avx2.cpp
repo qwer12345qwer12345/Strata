@@ -46,6 +46,9 @@ namespace vnni {
 #define STRATA_TQ_ROW_FN
 #endif
 #include "tq_avx2_rows.inl"
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#include "tq_avx2_pair_v2.inl"
+#endif
 #define STRATA_PAIR_VNNI 1
 #if defined(__GNUC__) || defined(__clang__)
 #define STRATA_PAIR_FN __attribute__((target("avxvnni")))
@@ -215,6 +218,44 @@ void tq_rows_avx2_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const T
     if (kb == 5) rows_tqp_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
     else if (kb == 6) rows_tqp_t<6>(w, row_bytes, n, a, nt, out, r0, r1);
     else rows_tqp_t<7>(w, row_bytes, n, a, nt, out, r0, r1);
+}
+
+// Explicit selector for the single-matrix Down dispatcher and in-process
+// A/B/C benchmark. Leave tq_rows_avx2 (also used by Gate+Up) unchanged.
+bool tq_rows_avx2_down(TqDownKernel mode, const int16_t* table, const uint8_t* w,
+                       size_t row_bytes, int n, const TqAct* const* a, int nt,
+                       float* const* out, int r0, int r1) {
+#if STRATA_AVXVNNI && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+    if (!tq_vnni_on() || n <= 0 || n > kTqMaxN || n % 128 != 0 ||
+        row_bytes < (size_t)(n / 128) * 34 || nt < 1 || nt > kTqMaxTokens ||
+        r0 < 0 || r1 < r0) return false;
+    if (mode == TqDownKernel::pair_v2) {
+        const int end = r1 - ((r1 - r0) & 1);
+        switch (nt) {
+            case 1: vnni::down_pair_tile<1>(table,w,row_bytes,n,a,out,r0,end); break;
+            case 2: vnni::down_pair_tile<2>(table,w,row_bytes,n,a,out,r0,end); break;
+            case 3: vnni::down_pair_tile<3>(table,w,row_bytes,n,a,out,r0,end); break;
+            case 4: vnni::down_pair_tile<4>(table,w,row_bytes,n,a,out,r0,end); break;
+            case 6: vnni::down_pair_tile<6>(table,w,row_bytes,n,a,out,r0,end); break;
+            default: break;
+        }
+        if (nt <= 4 || nt == 6) r0 = end;
+        if (r0 == r1) return true;
+    } else if (mode == TqDownKernel::pair) {
+        if (nt == 3) { vnni::rows_pair_t<3>(table,w,row_bytes,n,a,nt,out,r0,r1); return true; }
+        if (nt == 4) { vnni::rows_pair_t<4>(table,w,row_bytes,n,a,nt,out,r0,r1); return true; }
+        if (nt == 6) { vnni::rows_pair_t<6>(table,w,row_bytes,n,a,nt,out,r0,r1); return true; }
+    } else if (mode != TqDownKernel::wide) return false;
+    if (nt == 3) vnni::rows_t<8,3>(table,w,row_bytes,n,a,nt,out,r0,r1);
+    else if (nt == 4) vnni::rows_t<8,4>(table,w,row_bytes,n,a,nt,out,r0,r1);
+    else if (nt == 6) vnni::rows_t<8,6>(table,w,row_bytes,n,a,nt,out,r0,r1);
+    else vnni::rows_t<8>(table,w,row_bytes,n,a,nt,out,r0,r1);
+    return true;
+#else
+    (void)mode; (void)table; (void)w; (void)row_bytes; (void)n;
+    (void)a; (void)nt; (void)out; (void)r0; (void)r1;
+    return false;
+#endif
 }
 
 void tq_rows_avx2(int kb, const int16_t* table, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
