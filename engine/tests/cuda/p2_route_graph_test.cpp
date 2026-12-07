@@ -59,7 +59,7 @@ static void test(int E, int K) {
     for (int replay=0;replay<3;++replay) {
         // Vary residency on the same captured graph, including no-op and margin rejection.
         if (replay==1) res[K]=-1;
-        if (replay==2) { res[K+2]=0; z[K+2]=-1.f; z[E+K+2]=-1.f; }
+        if (replay==2) { res[K+2]=0; for (int t=0;t<T;++t) for (int e=K;e<E;++e) z[t*E+e]-=.1f; }
         ck(cudaMemcpy(dr,res.data(),res.size()*sizeof(int32_t),cudaMemcpyHostToDevice));
         ck(cudaMemcpy(dz,z.data(),z.size()*sizeof(float),cudaMemcpyHostToDevice));
         router_top10(dz,T,E,K,di,dw,stream); finish(stream,event);
@@ -80,6 +80,7 @@ static void test(int E, int K) {
                     hs[t].anchor_blocked==int(ref[t].anchor_blocked));
             if (replay==0) require(hs[t].swaps==1);
             if (replay==1) require(hs[t].swaps==0);
+            if (replay==2) require(hs[t].swaps==0 && hs[t].margin_blocked>0);
         }
         // Exercise the exact CPU pruning helper and mapped return kernel.
         std::memcpy(hw,w.data(),w.size()*sizeof(float));
