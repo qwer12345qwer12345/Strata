@@ -1,10 +1,10 @@
-# P2 gated routing — reference-only draft / NOT ready for blind benchmarks
+# P2 gated routing — mathematical reference and experiment budgets
 
 Base: prod/looped-gyro-m-opt @ 07382b23468c5fe9aa2c899a63bce02ac9cde65c.
 
 ## Status
 
-This draft adds a deterministic C++20 host reference and CMake test registration. It intentionally does NOT wire either policy into CUDA, CPU dispatch, or environment parsing. Do not treat this as a runtime acceleration, a measured quality improvement, or a production bitwise-parity certification. No existing runtime source is changed and no CUDA synchronization API call is added. The sandbox has GCC 14.2.0 but no nvcc and cannot resolve github.com for a full checkout; the repository was accessed through GitHub's API. Full CMake configuration, production parity, CUDA tests, and actual telemetry remain open.
+This document preserves the independent Oracle, original mathematics and baseline audit. The production CUDA/CPU/Verifier wiring, environment parser, telemetry, and test registration are now implemented on PR #26; see [runtime audit](P2_GATED_ROUTING_RUNTIME_AUDIT.md). GPU build, actual graph replay, end-to-end disabled parity and target benchmarks remain unverified.
 
 ## Baseline interface audit (line numbers at the pinned SHA)
 
@@ -35,13 +35,13 @@ Let p be the unbiased full softmax, S the mass of original top K, A the mass of 
 - Composition: L1(q,q'') <= min(2, 2A/S+2d). For a non-unit original FFN weight sum T, preserve T; the corresponding unnormalized L1 bound scales by T. Float output rounding requires an explicit tolerance, not literal exact real-arithmetic equality.
 - No router-distribution bound alone proves equal FFN output or zero quality loss: if expert outputs have norm <= L, output perturbation <= T*L*L1 for fixed expert outputs. Measure quality on target machine.
 
-## Reference interface and proposed runtime configuration
+## Independent Oracle and runtime configuration
 
 The new header accepts runtime E/K through spans, stable descending IDs (ties by ID), per-layer residency snapshot and final per-slot CPU mask. It returns row-level counters; it allocates and sorts on host and is NOT a hot-path implementation. Prior swaps weakest eligible original cold with an in-window resident, re-sorts by raw score and renormalizes from unbiased logits to original total weight. Miss keeps fixed slots and zeroes dropped weights; an integrating caller must actually suppress CPU tasks and feed identical new weights to the FFN combine. Protected layer is currently a boolean input.
 
-Proposed environment keys (NOT yet parsed): STRATA_PRIOR_GATED=0, STRATA_PRIOR_PROTECT_TOP=2, STRATA_PRIOR_CAND_WINDOW=0, STRATA_PRIOR_MAX_SWAPS=0, STRATA_PRIOR_MARGIN_MAX=0, STRATA_PRIOR_REMOVED_MASS_MAX=0, STRATA_MISS_TOPK=0, STRATA_MISS_TOPK_MIN_KEEP=0, STRATA_MISS_TOPK_MASS=1, STRATA_MISS_TOPK_MAX_W=0, STRATA_MISS_TOPK_MAX_DROP=0, STRATA_MISS_TOPK_PROTECT_LAYERS. Explicitly reject invalid parameters and conflict with legacy STRATA_ROUTE_PRIOR / STRATA_ROUTE_RESIDENT / STRATA_ROUTE_TAIL_SKIP (and associated renorm); do not silently stack quality-altering strategies.
+Implemented environment keys (defaults): STRATA_PRIOR_GATED=0, STRATA_PRIOR_PROTECT_TOP=2, STRATA_PRIOR_CAND_WINDOW=0, STRATA_PRIOR_MAX_SWAPS=0, STRATA_PRIOR_MARGIN_MAX=0, STRATA_PRIOR_REMOVED_MASS_MAX=0, STRATA_MISS_TOPK=0, STRATA_MISS_TOPK_MIN_KEEP=0, STRATA_MISS_TOPK_MASS=1, STRATA_MISS_TOPK_MAX_W=0, STRATA_MISS_TOPK_MAX_DROP=0, STRATA_MISS_TOPK_PROTECT_LAYERS. Explicitly reject invalid parameters and conflict with legacy STRATA_ROUTE_PRIOR / STRATA_ROUTE_RESIDENT / STRATA_ROUTE_TAIL_SKIP (and associated renorm); do not silently stack quality-altering strategies.
 
-Suggested starting sweeps after integration (clamp candidate width and rank limits to actual geometry; no change if protected minimum >= K):
+Suggested starting sweeps (validate candidate width and rank limits against actual model geometry; runtime rejects invalid enabled budgets):
 
 | parameter | conservative | balanced | aggressive |
 |---|---:|---:|---:|
@@ -57,7 +57,7 @@ Suggested starting sweeps after integration (clamp candidate width and rank limi
 
 These are explicit experimental budgets, not validated thresholds. Protect first/last and sensitive physical layers / loop passes until target evidence supports relaxing. Sweep prior-only and miss-only before combined, with identical seeds, prompt, model, cache conditions and pi v1.8.0 tasks.
 
-## Required runtime follow-up
+## Original integration checklist (implemented for serial CUDA Verify; validation outstanding)
 
 1. GPU prior: generic dimension-aware warp selection before plan/doorbell, use the original rank interval and valid residency snapshot. Preserve existing path when disabled and preserve raw normalization. Test tie order, malformed scores, graph replay, noncanonical geometry, residency updates and legacy conflicts.
 2. Miss: publish original per-row weights through the existing ordered doorbell only when enabled; use final CPU classification after PCIe/Foresight/remote decisions, before CPU prefetch/job construction. Carry a fixed-slot drop mask and normalized weights back via the existing ordered completion protocol, with a single source of truth for GPU combine. Audit all graph and device-plan variants, remote and peer paths; fail closed on unsupported paths. Do not add CUDA synchronization or hot-path locks.
