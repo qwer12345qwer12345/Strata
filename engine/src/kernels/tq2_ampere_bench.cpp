@@ -121,6 +121,19 @@ bool capture(Case& c, int phase, Graph& g) {
     return cuda_ok(cudaGraphInstantiate(&g.exec, g.graph, nullptr, nullptr, 0), "graph instantiate");
 }
 bool launch(const Graph& g, Case& c) { return cuda_ok(cudaGraphLaunch(g.exec, c.stream), "graph launch"); }
+bool wait_stream(Case& c) {
+    cudaEvent_t done = nullptr;
+    if (!cuda_ok(cudaEventCreate(&done), "create completion event")) return false;
+    bool ok = cuda_ok(cudaEventRecord(done, c.stream), "record completion event");
+    if (ok) {
+        cudaError_t e;
+        do { e = cudaEventQuery(done); } while (e == cudaErrorNotReady);
+        ok = cuda_ok(e, "query completion event");
+    }
+    (void) cudaEventDestroy(done);
+    return ok;
+}
+
 
 bool capture_down_bench(Case& c, int rows, int sw, const void* hq, Graph& g) {
     if (!cuda_ok(cudaStreamBeginCapture(c.stream, cudaStreamCaptureModeGlobal), "begin direct down capture")) return false;
@@ -149,8 +162,11 @@ bool time_graph(const Graph& g, Case& c, int iters, float& us, int& executions) 
     constexpr int warmup = 2;
     for (int i = 0; i < warmup; ++i) if (!launch(g, c)) return false;
     cudaEvent_t start = nullptr, stop = nullptr;
-    if (!cuda_ok(cudaEventCreate(&start), "create start event") ||
-        !cuda_ok(cudaEventCreate(&stop), "create stop event")) return false;
+    if (!cuda_ok(cudaEventCreate(&start), "create start event")) return false;
+    if (!cuda_ok(cudaEventCreate(&stop), "create stop event")) {
+        (void) cudaEventDestroy(start);
+        return false;
+    }
     bool ok = cuda_ok(cudaEventRecord(start, c.stream), "record start");
     for (int i = 0; ok && i < iters; ++i) ok = launch(g, c);
     if (ok) ok = cuda_ok(cudaEventRecord(stop, c.stream), "record stop");
@@ -186,14 +202,14 @@ bool run_gu(Case& c, int iters) {
     Graph base, opt;
     set_env("STRATA_TQ2_GPU_GU_PAIR", "0"); set_env("STRATA_TQ2_GPU_DOWN_ROWS", "0");
     K::native_expert_tq2_gpu_reset_stats();
-    if (!capture(c, 3, base) || !launch(base, c) ||
+    if (!capture(c, 3, base) || !launch(base, c) || !wait_stream(c) ||
         !cuda_ok(cudaMemcpy(bg.data(), c.scratch, bytes, cudaMemcpyDeviceToHost), "copy baseline gate") ||
         !cuda_ok(cudaMemcpy(bu.data(), (uint8_t*) c.scratch + c.fa, bytes, cudaMemcpyDeviceToHost), "copy baseline up")) return false;
     float bt = 0; int be = 0;
     if (!time_graph(base, c, iters, bt, be)) return false;
     set_env("STRATA_TQ2_GPU_GU_PAIR", "1");
     K::native_expert_tq2_gpu_reset_stats();
-    if (!capture(c, 3, opt) || !launch(opt, c) ||
+    if (!capture(c, 3, opt) || !launch(opt, c) || !wait_stream(c) ||
         !cuda_ok(cudaMemcpy(og.data(), c.scratch, bytes, cudaMemcpyDeviceToHost), "copy paired gate") ||
         !cuda_ok(cudaMemcpy(ou.data(), (uint8_t*) c.scratch + c.fa, bytes, cudaMemcpyDeviceToHost), "copy paired up")) return false;
     float ot = 0; int oe = 0;
@@ -235,7 +251,7 @@ bool run_down(Case& c, int rows, int sw, int iters) {
     const void* hq = (const uint8_t*) c.scratch + 3 * c.fa;
 
     // Benchmark the audited baseline Down kernel alone, not GU+SwiGLU+Down.
-    if (!capture_down_baseline(c, hq, base) || !launch(base, c) ||
+    if (!capture_down_baseline(c, hq, base) || !launch(base, c) || !wait_stream(c) ||
         !cuda_ok(cudaMemcpy(bo.data(), c.out, bytes, cudaMemcpyDeviceToHost), "copy baseline down")) return false;
     float bt = 0; int be = 0;
     if (!time_graph(base, c, iters, bt, be)) return false;
@@ -246,7 +262,7 @@ bool run_down(Case& c, int rows, int sw, int iters) {
     set_env("STRATA_TQ2_GPU_DOWN_ROWS", rows == 1 ? "0" : rb);
     set_env("STRATA_TQ2_GPU_DOWN_SUBWARP", sb);
     K::native_expert_tq2_gpu_reset_stats();
-    if (!capture_down_bench(c, rows, sw, hq, tuned) || !launch(tuned, c) ||
+    if (!capture_down_bench(c, rows, sw, hq, tuned) || !launch(tuned, c) || !wait_stream(c) ||
         !cuda_ok(cudaMemcpy(to.data(), c.out, bytes, cudaMemcpyDeviceToHost), "copy tuned down")) return false;
     float tt = 0; int te = 0;
     if (!time_graph(tuned, c, iters, tt, te)) return false;
