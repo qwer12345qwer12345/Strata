@@ -99,6 +99,10 @@ void tq_rows_avx2(int kb, const int16_t* tab, const uint8_t* w, size_t row_bytes
 bool tq_gu_rows_avx2_fused(int kb, const int16_t* table, const uint8_t* gate, const uint8_t* up,
                           size_t row_bytes, int n, const TqAct* const* a, int nt,
                           float* const* gp, float* const* upout, int r0, int r1);
+/// Explicit PIPE selector for same-process parity/benchmark; bypasses only the cached PIPE flag.
+bool tq_gu_rows_avx2_fused_mode(bool pipe, int kb, const int16_t* table, const uint8_t* gate, const uint8_t* up,
+                          size_t row_bytes, int n, const TqAct* const* a, int nt,
+                          float* const* gp, float* const* upout, int r0, int r1);
 /// The TQP pair layout (types 147-149) on AVX2.  AVX-512 also takes this kernel: the pair layout has no
 /// AVX-512 form yet (no AVX-512 machine has verified one), and the AVX2 path is exact.
 void tq_rows_avx2_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,

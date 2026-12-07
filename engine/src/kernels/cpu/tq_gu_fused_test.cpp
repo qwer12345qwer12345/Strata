@@ -1,6 +1,7 @@
 // TQ2_T cross-matrix parity and interleaved A/B benchmark (no model required).
 #include "strata/kernels/cpu/tq_cpu.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -32,9 +33,9 @@ struct Fixture {
     std::vector<TqAct> acts;
     std::array<const TqAct*,kTqMaxTokens> a{};
     std::array<const void*,kTqMaxTokens> raw{};
-    Fixture(int dim, int nr, int bits, int pad, bool extreme)
+    Fixture(int dim, int nr, int bits, int pad, bool extreme, bool exact=false)
         : n(dim), rows(nr), kb(bits), rb((size_t)(n/128)*(2+4*kb)+pad+(n<128 && pad==0?1:0)),
-          off(rb*rows+17), astride((size_t)(n/32)*34+1), blob(off+rb*rows),
+          off(rb*rows+(exact?0:17)), astride((size_t)(n/32)*34+1), blob(off+rb*rows),
           q8(astride*kTqMaxTokens), acts(kTqMaxTokens) {
         uint32_t seed=0x12345678u+(uint32_t)n+(uint32_t)rows;
         auto rnd=[&](){seed=1664525u*seed+1013904223u; return seed>>8;};
@@ -142,35 +143,48 @@ bool set_env(const char* name,const char* value) {
 #endif
 }
 int bench() {
-    // The normal dispatcher caches switches. Configure the comparator before
-    // the first call; the explicit candidate entry bypasses only GU_FUSED.
     if(!set_env("STRATA_TQ_AVXVNNI","1") || !set_env("STRATA_TQ_AVXVNNI_WIDE","1") ||
        !set_env("STRATA_TQ_AVXVNNI_PAIR","0") || !set_env("STRATA_TQ_AVXVNNI_NARROW","0")) return 2;
     if(!expected_vnni()) { std::puts("SKIP: compiled AVX-VNNI GU kernel required"); return 77; }
-    constexpr int rows=8192,n=2560,reps=8;
-    Fixture f(n,rows,8,0,false);
-    Outputs g(rows),u(rows),fg(rows),fu(rows);
+    constexpr int rows=640,n=2560,reps=12,rounds=3;
+    Fixture f(n,rows,8,0,false,true);
+    if(f.rb!=680 || f.off!=435200) return 1;
+    Outputs g(rows),u(rows),fg(rows),fu(rows),pg(rows),pu(rows);
     using Clock=std::chrono::steady_clock;
     for(int nt:{1,2,3,4,6}) {
-        separate(f,nt,0,rows,g,u,false);
-        if(!fused(f,nt,0,rows,fg,fu) || !g.same(fg) || !u.same(fu)) {
+        auto run=[&](int mode) {
+            if(mode==0) { separate(f,nt,0,rows,g,u,false); return true; }
+            Outputs& x=mode==1?fg:pg;
+            Outputs& y=mode==1?fu:pu;
+            return tq_gu_rows_avx2_fused_mode(mode==2,8,tq_state_table(),f.gate(),f.up(),f.rb,f.n,
+                                             f.a.data(),nt,x.p.data(),y.p.data(),0,rows);
+        };
+        auto equal=[&]() { return g.same(fg)&&u.same(fu)&&g.same(pg)&&u.same(pu); };
+        if(!run(0)||!run(1)||!run(2)||!equal()) {
             std::fprintf(stderr,"benchmark parity FAIL nt=%d\n",nt); return 1;
         }
-        double wide_sec=0,fused_sec=0;
-        auto wide=[&](){const auto s=Clock::now();separate(f,nt,0,rows,g,u,false);
-                        wide_sec+=std::chrono::duration<double>(Clock::now()-s).count();};
-        auto candidate=[&](){const auto s=Clock::now();const bool ok=fused(f,nt,0,rows,fg,fu);
-                             fused_sec+=std::chrono::duration<double>(Clock::now()-s).count();return ok;};
-        for(int j=0;j<reps;++j) {
-            if(j&1) { if(!candidate()) return 1; wide(); }
-            else { wide(); if(!candidate()) return 1; }
+        std::array<std::vector<double>,3> times;
+        for(int round=0;round<rounds;++round) {
+            std::array<int,3> order{0,1,2};
+            do {
+                for(int mode:order) {
+                    const auto start=Clock::now();
+                    for(int j=0;j<reps;++j) if(!run(mode)) return 1;
+                    const double blocks=(double)reps*rows*(n/128);
+                    times[mode].push_back(std::chrono::duration<double>(Clock::now()-start).count()*1e9/blocks);
+                }
+            } while(std::next_permutation(order.begin(),order.end()));
         }
-        if(!g.same(fg)||!u.same(fu)) return 1;
-        const double blocks=(double)reps*rows*(n/128);
-        const double bytes=blocks*2*34;
-        std::printf("nt=%d WIDE(2x) %.3f us %.3f ns/GU-block %.3f GB/s | GU_FUSED %.3f us %.3f ns/GU-block %.3f GB/s | %.3fx\n",
-                    nt,wide_sec*1e6/reps,wide_sec*1e9/blocks,bytes/wide_sec/1e9,
-                    fused_sec*1e6/reps,fused_sec*1e9/blocks,bytes/fused_sec/1e9,wide_sec/fused_sec);
+        if(!equal()) return 1;
+        auto median=[](std::vector<double> v) {
+            std::sort(v.begin(),v.end());
+            return (v[v.size()/2-1]+v[v.size()/2])*0.5;
+        };
+        const double w=median(times[0]),f0=median(times[1]),f1=median(times[2]);
+        std::printf("nt=%d WIDE %.3f PIPE=0 %.3f PIPE=1 %.3f ns/GU-block | WIDE/PIPE1 %.3fx PIPE0/PIPE1 %.3fx\n",
+                    nt,w,f0,f1,w/f1,f0/f1);
+        for(size_t i=0;i<times[0].size();++i)
+            std::printf("  batch %zu %.3f %.3f %.3f\n",i,times[0][i],times[1][i],times[2][i]);
     }
     return 0;
 }

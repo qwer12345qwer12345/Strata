@@ -199,6 +199,117 @@ void gu_tile(const int16_t* table, const uint8_t* gate, const uint8_t* up,
         if constexpr(NT==6) { GU_ASM(GU_BODY6); }
     }
 }
+// PIPE=1: at the last token of group k, the old weight registers die
+// individually at the four dot instructions. Reuse each immediately for
+// one state of Gate-low(k+1), so four independent LUT requests overlap
+// the last dot/reduction. No extra weight loads; peak liveness stays <=16.
+// The next state window is entirely inside the current 34-byte block.
+#define GU_PIPE_DOT_TO(t,k,d) \
+    GU_WIN(g,k*8+8) GU_INDEX \
+    "movq " GU_STR(t) "*8(%[act]), %%rcx" GU_N \
+    "vmovdqa " GU_STR(k) "*64(%%rcx,%[qoff]), %%ymm12" GU_N \
+    "vpmaddwd %%ymm8, %%ymm12, %%ymm13" GU_N \
+    "vpbroadcastq (%[tab],%%rax,8), %%ymm8" GU_N \
+    "vpmaddwd %%ymm10, %%ymm12, %%ymm12" GU_N \
+    GU_NEXT "vpbroadcastq (%[tab],%%rax,8), %%ymm10" GU_N \
+    "vmovdqa " GU_STR(k) "*64+32(%%rcx,%[qoff]), %%ymm14" GU_N \
+    "%{vex%} vpdpwssd %%ymm9, %%ymm14, %%ymm13" GU_N \
+    GU_NEXT "vpbroadcastq (%[tab],%%rax,8), %%ymm9" GU_N \
+    "%{vex%} vpdpwssd %%ymm11, %%ymm14, %%ymm12" GU_N \
+    GU_NEXT "vpbroadcastq (%[tab],%%rax,8), %%ymm11" GU_N \
+    "vpunpckldq %%ymm12, %%ymm13, %%ymm14" GU_N \
+    "vpblendd $48, %%ymm10, %%ymm8, %%ymm8" GU_N \
+    "vpunpckhdq %%ymm12, %%ymm13, %%ymm13" GU_N \
+    "vpblendd $12, %%ymm9, %%ymm8, %%ymm8" GU_N \
+    "vpaddd %%ymm14, %%ymm13, %%ymm13" GU_N \
+    "vpblendd $3, %%ymm11, %%ymm8, %%ymm8" GU_N \
+    "vextracti128 $1, %%ymm13, %%xmm14" GU_N \
+    "vpaddd %%xmm14, %%xmm13, " GU_X(d) GU_N
+#define GU_PIPE_STAGE0(t,s) GU_PIPE_DOT_TO(t,0,s)
+#define GU_PIPE_STAGE1(t,s) GU_PIPE_DOT_TO(t,1,13) GU_PAIR_SUM_TO(s,s)
+#define GU_PIPE_STAGE2(t,s) GU_PIPE_DOT_TO(t,2,13) \
+    "vinserti128 $1, %%xmm13, " GU_Y(s) ", " GU_Y(s) GU_N
+#define GU_PIPE_TAIL(k) \
+    GU_WEIGHT(g,k+4,9) GU_WEIGHT(u,k,10) GU_WEIGHT(u,k+4,11)
+#define GU_PIPE_TAIL_LAST \
+    GU_WEIGHT_LAST(g,9) GU_WEIGHT(u,24,10) GU_WEIGHT_LAST(u,11)
+#define GU_PT1(m,last) last(0,4)
+#define GU_PT2(m,last) m(0,4) last(1,5)
+#define GU_PT3(m,last) GU_T2(m) last(2,6)
+#define GU_PT4(m,last) GU_T3(m) last(3,7)
+#define GU_PIPE_BODY(T,PT) T(GU_ZERO) "1:" GU_N \
+    GU_WEIGHTS0 PT(GU_STAGE0,GU_PIPE_STAGE0) \
+    GU_PIPE_TAIL(8) PT(GU_STAGE1,GU_PIPE_STAGE1) \
+    GU_PIPE_TAIL(16) PT(GU_STAGE2,GU_PIPE_STAGE2) \
+    GU_PIPE_TAIL_LAST T(GU_STAGE3) \
+    GU_SCALE(15) T(GU_FMA) GU_LOOP_END T(GU_END)
+#define GU_PIPE_PACK(k) \
+    GU_PACK_E(0,6,k) GU_PACK_O(1,6,k) \
+    GU_PACK_E(2,7,k) GU_PACK_O(3,7,k) \
+    GU_PACK_E(4,15,k) GU_PIPE_DOT_TO(5,k,13) \
+    "vinserti128 $1, %%xmm13, %%ymm15, %%ymm15" GU_N
+#define GU_PIPE_JOIN(k) \
+    GU_JOIN_E(0,6,k) GU_JOIN_O(1,6,k) \
+    GU_JOIN_E(2,7,k) GU_JOIN_O(3,7,k) \
+    GU_JOIN_E(4,15,k) GU_PIPE_DOT_TO(5,k,13) \
+    "vextracti128 $1, %%ymm15, %%xmm14" GU_N \
+    GU_PAIR_SUM(14) \
+    "vinserti128 $1, %%xmm13, %%ymm15, %%ymm15" GU_N
+// Keep prefetched Gate-low in YMM8 across the first pair's FP FMA.
+#define GU_PIPE_DX11 "vmovq %%r10, %%xmm11" GU_N "vpbroadcastq %%xmm11, %%ymm11" GU_N
+#define GU_PIPE_PAIR_FMA(t0,t1,s,acc,k) \
+    "movq " GU_STR(t0) "*8(%[act]), %%rcx" GU_N \
+    "vmovq %c[ds]+" GU_STR(k) "*4(%%rcx,%%rdx), %%xmm12" GU_N \
+    "vunpcklps %%xmm12, %%xmm12, %%xmm12" GU_N \
+    "movq " GU_STR(t1) "*8(%[act]), %%rcx" GU_N \
+    "vmovq %c[ds]+" GU_STR(k) "*4(%%rcx,%%rdx), %%xmm13" GU_N \
+    "vunpcklps %%xmm13, %%xmm13, %%xmm13" GU_N \
+    "vinsertf128 $1, %%xmm13, %%ymm12, %%ymm12" GU_N \
+    "vmulps %%ymm11, %%ymm12, %%ymm12" GU_N \
+    "vcvtdq2ps " GU_Y(s) ", " GU_Y(s) GU_N \
+    "vfmadd231ps %%ymm12, " GU_Y(s) ", " GU_Y(acc) GU_N
+#define GU_PIPE_BODY6 GU_T6(GU_ZERO) "1:" GU_N GU_SCALE(15) \
+    "vmovq %%xmm15, %%r10" GU_N \
+    GU_WEIGHTS0 GU_PIPE_PACK(0) GU_PIPE_TAIL(8) GU_PIPE_JOIN(1) \
+    GU_PIPE_DX11 GU_PIPE_PAIR_FMA(0,1,6,0,0) GU_PIPE_PAIR_FMA(2,3,7,1,0) GU_PIPE_PAIR_FMA(4,5,15,2,0) \
+    GU_PIPE_TAIL(16) GU_PIPE_PACK(2) GU_PIPE_TAIL_LAST GU_JOIN(3) \
+    GU_DX8 GU_PAIR_FMA(0,1,6,3,2) GU_PAIR_FMA(2,3,7,4,2) GU_PAIR_FMA(4,5,15,5,2) \
+    GU_LOOP_END GU_END_PAIR(0,1,0,3) GU_END_PAIR(2,3,1,4) GU_END_PAIR(4,5,2,5)
+template<int NT>
+__attribute__((target("avxvnni"), noinline))
+void gu_pipe_tile(const int16_t* table, const uint8_t* gate, const uint8_t* up,
+             size_t row_bytes, int n, const TqAct* const* a,
+             float* const* gp, float* const* upout, int r0, int r1) {
+    static_assert(NT == 1 || NT == 2 || NT == 3 || NT == 4 || NT == 6);
+    static_assert(offsetof(TqAct,q) == 0);
+    for (int r=r0; r<r1; ++r) {
+        const uint8_t* g=gate+(size_t)r*row_bytes;
+        const uint8_t* u=up+(size_t)r*row_bytes;
+        size_t qoff=0;
+        int nb=n/128;
+        if constexpr(NT==1) { GU_ASM(GU_PIPE_BODY(GU_T1,GU_PT1)); }
+        if constexpr(NT==2) { GU_ASM(GU_PIPE_BODY(GU_T2,GU_PT2)); }
+        if constexpr(NT==3) { GU_ASM(GU_PIPE_BODY(GU_T3,GU_PT3)); }
+        if constexpr(NT==4) { GU_ASM(GU_PIPE_BODY(GU_T4,GU_PT4)); }
+        if constexpr(NT==6) { GU_ASM(GU_PIPE_BODY6); }
+    }
+}
+#undef GU_PIPE_BODY6
+#undef GU_PIPE_PAIR_FMA
+#undef GU_PIPE_DX11
+#undef GU_PIPE_JOIN
+#undef GU_PIPE_PACK
+#undef GU_PIPE_BODY
+#undef GU_PT4
+#undef GU_PT3
+#undef GU_PT2
+#undef GU_PT1
+#undef GU_PIPE_TAIL_LAST
+#undef GU_PIPE_TAIL
+#undef GU_PIPE_STAGE2
+#undef GU_PIPE_STAGE1
+#undef GU_PIPE_STAGE0
+#undef GU_PIPE_DOT_TO
 #undef GU_ASM
 #undef GU_BODY6
 #undef GU_BODY
