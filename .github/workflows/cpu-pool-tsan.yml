@@ -1,0 +1,43 @@
+name: CPU pool ThreadSanitizer
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/cpu-pool-tsan.yml
+      - engine/CMakeLists.txt
+      - engine/CMakePresets.json
+      - engine/cmake/**
+      - engine/include/strata/kernels/cpu/**
+      - engine/include/strata/platform/cpu_relax.hpp
+      - engine/src/kernels/cpu/**
+      - engine/tests/cpu/cpu_pool_opt_test.cpp
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpu-pool-tsan-\${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-pool-tsan:
+    name: CPU native experts / TSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure native CPU test build with TSan
+        run: |
+          cmake -S engine --preset cpu-check-native -B build/cpu-pool-tsan \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g -O1" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+      - name: Build deterministic CPU pool test
+        run: cmake --build build/cpu-pool-tsan --target cpu_pool_opt_test --parallel 2
+      - name: Run 24-thread TSan stress and byte-parity checks
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: ctest --test-dir build/cpu-pool-tsan -R '^cpu_pool_opt_test$' --output-on-failure
