@@ -3203,7 +3203,7 @@ static double pcie_pool_k(double r) {
 // the share by less than a step and it stops moving after the third.  STRATA_PCIE_FRAC_DEFAULT=old keeps the 0.1.41 rule.
 struct PcieAuto {
     static constexpr double kPoolFactor = 1.85;
-    bool inclusive_scale = false;
+    double inclusive_scale = 1.0, inclusive_link_cap = 0.0;
     bool on = false;
     double link_gbps = 0.0, blob_bytes = 0.0;
     double mark_ms = 0.0;
@@ -3233,10 +3233,11 @@ struct PcieAuto {
         if (++updates >= 3) on = false;
         if (!(tc > 1.0) || !(blob_bytes > 0.0) || !(link_gbps > 0.0)) return -1.0;
         const double r = blob_bytes / (tc * 1e-6) / 1e9;
-        const double f = strata::core::p2_pcie_share(link_gbps, pcie_pool_k(r) * r, pcie_share_max(), inclusive_scale, inclusive_scale);
+        const double scale = strata::core::p2_link_scale(link_gbps, inclusive_scale, inclusive_link_cap, true);
+        const double f = strata::core::p2_pcie_share(link_gbps, pcie_pool_k(r) * r, pcie_share_max(), scale);
         *tc_us = tc;
         *rate = r;
-        return std::fabs(f - cur) < 0.025 ? -1.0 : f;
+        return std::fabs(f - cur) < (scale == 1.0 ? 0.025 : 1.0 / 256.0) ? -1.0 : f;
     }
 };
 
@@ -12568,9 +12569,12 @@ int main(int argc, char** argv) {
     if (strata::core::inclusive_host_requested() && !o.resident_cpu_experts)
         std::fprintf(stderr, "strata: Inclusive Host inactive: requires --resident-experts or a resident budget\n");
     // Never infer zero copyback from the request flag: pinning can fall back to Exclusive.
-    const bool p2_scale = strata::core::p2_inclusive_scale_requested() && src.inclusive_host_active() &&
-                          !pcie_given && o.pcie_frac_auto && o.pcie_probe_gbps > 0.0 &&
-                          o.adapt_every > 0 && o.adapt_swaps > 0;
+    const double p2_requested_scale = strata::core::p2_fraction(std::getenv("STRATA_PCIE_INCLUSIVE_SCALE"), 1.0,
+                                      std::numeric_limits<double>::max()).value_or(1.0);
+    const double p2_link_cap = strata::core::p2_fraction(std::getenv("STRATA_PCIE_INCLUSIVE_LINK_CAP_GBPS"), 0.0,
+                               std::numeric_limits<double>::max()).value_or(0.0);
+    const bool p2_active = src.inclusive_host_active() && !pcie_given && o.pcie_frac_auto;
+    const double p2_scale = strata::core::p2_link_scale(o.pcie_probe_gbps, p2_requested_scale, p2_link_cap, p2_active);
     // (the arena mode has no RAM copy to exchange with: its experts are always in RAM, the tier only copies them in)
     if (o.adapt_async && !src.complement_ready() && srcp != &arena_src) adapt_async_off("the resident RAM mode is not running");
     // pp-opt: with the file tier unbuffered, the mapped view of experts.bin is only a fallback from here on - and while
@@ -15335,7 +15339,7 @@ int main(int argc, char** argv) {
 #endif
             if (new_start) {
                 const double r = std::min(65.0, 4.0 * (double) pool.workers());
-                const double f0 = strata::core::p2_pcie_share(o.pcie_probe_gbps, pcie_pool_k(r) * r, pcie_share_max(), p2_scale, p2_scale);
+                const double f0 = strata::core::p2_pcie_share(o.pcie_probe_gbps, pcie_pool_k(r) * r, pcie_share_max(), p2_scale);
                 std::fprintf(stderr, "strata serve: PCIe share: start %.2f from %d pool workers (assumed %.0f GB/s of expert bytes) and the %.1f GB/s link (was %.2f)\n",
                              f0, pool.workers(), r, o.pcie_probe_gbps, o.pcie_frac);
                 o.pcie_frac = f0;
@@ -15421,7 +15425,8 @@ int main(int argc, char** argv) {
             double sum = 0.0;
             for (int64_t l = 0; l < g.n_layers; ++l) sum += (double) pl.blob_bytes(l);
             pcie_auto.on = true;
-            pcie_auto.inclusive_scale = p2_scale;
+            pcie_auto.inclusive_scale = p2_active ? p2_requested_scale : 1.0;
+            pcie_auto.inclusive_link_cap = p2_link_cap;
             pcie_auto.link_gbps = o.pcie_probe_gbps;
             pcie_auto.blob_bytes = g.n_layers > 0 ? sum / (double) g.n_layers : 0.0;
             const char* hot = std::getenv("STRATA_PCIE_HOT_PROBE");
@@ -15516,7 +15521,9 @@ int main(int argc, char** argv) {
                 drive.d.fetch_admit = adapt_fetch();
                 drive.d.fetch_inclusive = src.inclusive_host_active();
                 drive.d.fetch_resident = src.complement_ready() && !drive.d.fetch_inclusive;
-                drive.d.fetch_dampener.configure(host_res.size());
+                auto damp_cfg = strata::core::FetchDampenerConfig::from_env();
+                damp_cfg.configure_recovery(drive.d.fetch_inclusive, static_cast<std::uint64_t>(xcache.slots()), o.pcie_probe_gbps);
+                drive.d.fetch_dampener.configure(host_res.size(), damp_cfg);
                 drive.d.plan->fetch_tracking = drive.d.fetch_inclusive || drive.d.fetch_dampener.enabled() ||
                     strata::core::FetchWindowDiag::enabled();
                 if (drive.d.fetch_dampener.enabled())
@@ -15537,8 +15544,8 @@ int main(int argc, char** argv) {
                              drive.d.fetch_inclusive ? "; Inclusive Host H2D-only, final physical-layer visit, deferred map" : "");
             }
         }
-        std::fprintf(stderr, "strata: P2 decay=%.6g pcie_inclusive_scale=%d pcie_share_override=%.6g damp_warmup=%llu\n",
-                     (double)o.adapt_decay, (int)p2_scale, p2_pcie_override.value_or(-1.0),
+        std::fprintf(stderr, "strata: P2 decay=%.6g pcie_inclusive_scale=%.6g pcie_share_override=%.6g damp_warmup=%llu\n",
+                     (double)o.adapt_decay, p2_scale, p2_pcie_override.value_or(-1.0),
                      (unsigned long long)(drive.d.fetch_dampener.warmup_enabled() ? strata::core::FetchDampenerConfig::number("STRATA_ADAPT_DAMP_WARMUP_WINDOWS", 0) : 0));
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
@@ -15825,7 +15832,7 @@ int main(int argc, char** argv) {
         auto snapshot_usage = [&]() -> std::vector<float> {
             std::vector<float> snap = drive.d.usage;
             for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) snap[i];
-            for (float& v : drive.d.usage) v *= o.adapt_decay;
+            strata::core::p2_decay_usage(drive.d.usage, o.adapt_decay);
             return snap;
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
@@ -16311,7 +16318,7 @@ int main(int argc, char** argv) {
                     a_res = host_res;
                     // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
                     for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
-                    for (float& v : drive.d.usage) v *= o.adapt_decay;
+                    strata::core::p2_decay_usage(drive.d.usage, o.adapt_decay);
                     if (a_inline) {   // the arena: choose here (no copy back to wait for), then straight on to step 2
                         const Clock::time_point tp0 = Clock::now();
                         a_pick();
@@ -25623,10 +25630,11 @@ int main(int argc, char** argv) {
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         drive.d.plan = ver.plan_sink();
-        if (p2_scale) {
-            const double r = std::min(65.0, 4.0 * (double)pool.workers());
-            o.pcie_frac = strata::core::p2_pcie_share(o.pcie_probe_gbps, pcie_pool_k(r) * r, pcie_share_max(), true, true);
-        }
+        if (p2_scale > 1.0 && native_pack)
+            o.pcie_frac = pcie_frac_for_gbps(o.pcie_probe_gbps * p2_scale,
+                strata::pcie_start_frac(!strata::kernels::cpu::expert_layout().fmt.empty() &&
+                    strata::kernels::cpu::expert_layout().fmt[0].gu_type == 40, native_pack,
+                    pcie_share_gfx12_default(), false, strata::qwen_defaults_026()));
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
@@ -25692,7 +25700,9 @@ int main(int argc, char** argv) {
                 drive.d.fetch_admit = adapt_fetch();
                 drive.d.fetch_inclusive = src.inclusive_host_active();
                 drive.d.fetch_resident = src.complement_ready() && !drive.d.fetch_inclusive;
-                drive.d.fetch_dampener.configure(host_res.size());
+                auto damp_cfg = strata::core::FetchDampenerConfig::from_env();
+                damp_cfg.configure_recovery(drive.d.fetch_inclusive, static_cast<std::uint64_t>(xcache.slots()), o.pcie_probe_gbps);
+                drive.d.fetch_dampener.configure(host_res.size(), damp_cfg);
                 drive.d.plan->fetch_tracking = drive.d.fetch_inclusive || drive.d.fetch_dampener.enabled() ||
                     strata::core::FetchWindowDiag::enabled();
                 if (drive.d.fetch_dampener.enabled())
@@ -25714,8 +25724,8 @@ int main(int argc, char** argv) {
                              drive.d.fetch_inclusive ? "; Inclusive Host H2D-only, final physical-layer visit, deferred map" : "");
             }
         }
-        std::fprintf(stderr, "strata: P2 decay=%.6g pcie_inclusive_scale=%d pcie_share_override=%.6g damp_warmup=%llu\n",
-                     (double)o.adapt_decay, (int)p2_scale, p2_pcie_override.value_or(-1.0),
+        std::fprintf(stderr, "strata: P2 decay=%.6g pcie_inclusive_scale=%.6g pcie_share_override=%.6g damp_warmup=%llu\n",
+                     (double)o.adapt_decay, p2_scale, p2_pcie_override.value_or(-1.0),
                      (unsigned long long)(drive.d.fetch_dampener.warmup_enabled() ? strata::core::FetchDampenerConfig::number("STRATA_ADAPT_DAMP_WARMUP_WINDOWS", 0) : 0));
         // before every window: the device's table follows the host's (the tier's evictions while its copies are in
         // flight, STRATA_ADAPT_FETCH's admissions - see the serve path); the hook's captures live in this block, so it
@@ -26351,7 +26361,7 @@ int main(int argc, char** argv) {
             bool adapt_ok = true;
             if (!drive.d.usage.empty() && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                 std::vector<float> usnap = drive.d.usage;
-                for (float& v : drive.d.usage) v *= o.adapt_decay;
+                strata::core::p2_decay_usage(drive.d.usage, o.adapt_decay);
                 adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
             }
             strata::core::progress_at("spec loop: commit", (int64_t) T);
