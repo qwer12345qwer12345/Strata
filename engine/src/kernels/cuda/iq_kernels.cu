@@ -6912,6 +6912,9 @@ bool native_expert_tq2_gpu_kernel_attributes(int kernel, int rows, int subwarp,
     if (kernel == 0) e = cudaFuncGetAttributes(&a, (const void*) native_gu_multi_kernel<144, true, true>);
     else if (kernel == 1) e = cudaFuncGetAttributes(&a, (const void*) tq2_gpu_gu_pair_kernel<true>);
     else if (kernel == 2) e = cudaFuncGetAttributes(&a, (const void*) native_down_multi_kernel<144, true, true>);
+    else if (kernel == 3 && rows == 1 && subwarp == 8) e = cudaFuncGetAttributes(&a, (const void*) tq2_gpu_down_rows_kernel<1, 8, true>);
+    else if (kernel == 3 && rows == 1 && subwarp == 16) e = cudaFuncGetAttributes(&a, (const void*) tq2_gpu_down_rows_kernel<1, 16, true>);
+    else if (kernel == 3 && rows == 1 && subwarp == 32) e = cudaFuncGetAttributes(&a, (const void*) tq2_gpu_down_rows_kernel<1, 32, true>);
     else if (kernel == 3 && rows == 2 && subwarp == 8) e = cudaFuncGetAttributes(&a, (const void*) tq2_gpu_down_rows_kernel<2, 8, true>);
     else if (kernel == 3 && rows == 2 && subwarp == 16) e = cudaFuncGetAttributes(&a, (const void*) tq2_gpu_down_rows_kernel<2, 16, true>);
     else if (kernel == 3 && rows == 2 && subwarp == 32) e = cudaFuncGetAttributes(&a, (const void*) tq2_gpu_down_rows_kernel<2, 32, true>);
@@ -6926,6 +6929,35 @@ bool native_expert_tq2_gpu_kernel_attributes(int kernel, int rows, int subwarp,
     return true;
 #else
     (void) kernel; (void) rows; (void) subwarp;
+    return false;
+#endif
+}
+
+bool native_expert_tq2_gpu_bench_launch_down_rows(
+    int rows, int subwarp, int64_t grid_groups, const unsigned long long* grp_ptr,
+    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const void* hq,
+    const NativeExpertLayout& L, float* out, void* stream) noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if ((rows != 1 && rows != 2 && rows != 4) ||
+        (subwarp != 8 && subwarp != 16 && subwarp != 32) ||
+        grid_groups <= 0 || !tq2_gpu_down_rows_ok(L)) return false;
+    const cudaStream_t s = (cudaStream_t) stream;
+    dim3 grid;
+    if (rows == 1 && subwarp == 8) grid = tq2_gpu_launch_down_rows<1, 8>(grid_groups, s, grp_ptr, grp_start, n_groups, ent_dst, (const block_q8_1*) hq, L, out);
+    else if (rows == 1 && subwarp == 16) grid = tq2_gpu_launch_down_rows<1, 16>(grid_groups, s, grp_ptr, grp_start, n_groups, ent_dst, (const block_q8_1*) hq, L, out);
+    else if (rows == 1 && subwarp == 32) grid = tq2_gpu_launch_down_rows<1, 32>(grid_groups, s, grp_ptr, grp_start, n_groups, ent_dst, (const block_q8_1*) hq, L, out);
+    else if (rows == 2 && subwarp == 8) grid = tq2_gpu_launch_down_rows<2, 8>(grid_groups, s, grp_ptr, grp_start, n_groups, ent_dst, (const block_q8_1*) hq, L, out);
+    else if (rows == 2 && subwarp == 16) grid = tq2_gpu_launch_down_rows<2, 16>(grid_groups, s, grp_ptr, grp_start, n_groups, ent_dst, (const block_q8_1*) hq, L, out);
+    else if (rows == 2 && subwarp == 32) grid = tq2_gpu_launch_down_rows<2, 32>(grid_groups, s, grp_ptr, grp_start, n_groups, ent_dst, (const block_q8_1*) hq, L, out);
+    else if (rows == 4 && subwarp == 8) grid = tq2_gpu_launch_down_rows<4, 8>(grid_groups, s, grp_ptr, grp_start, n_groups, ent_dst, (const block_q8_1*) hq, L, out);
+    else if (rows == 4 && subwarp == 16) grid = tq2_gpu_launch_down_rows<4, 16>(grid_groups, s, grp_ptr, grp_start, n_groups, ent_dst, (const block_q8_1*) hq, L, out);
+    else grid = tq2_gpu_launch_down_rows<4, 32>(grid_groups, s, grp_ptr, grp_start, n_groups, ent_dst, (const block_q8_1*) hq, L, out);
+    g_tq2_gpu_host_stats.down_rows_launches.fetch_add(1, std::memory_order_relaxed);
+    g_tq2_gpu_host_stats.down_rows_blocks.fetch_add((uint64_t) grid.x * grid.y, std::memory_order_relaxed);
+    return true;
+#else
+    (void) rows; (void) subwarp; (void) grid_groups; (void) grp_ptr; (void) grp_start;
+    (void) n_groups; (void) ent_dst; (void) hq; (void) L; (void) out; (void) stream;
     return false;
 #endif
 }

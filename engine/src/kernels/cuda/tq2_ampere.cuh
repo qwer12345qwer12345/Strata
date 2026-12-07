@@ -165,7 +165,7 @@ __global__ void __launch_bounds__(256) tq2_gpu_down_rows_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
     const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
-    static_assert(R == 2 || R == 4, "TQ2_T down rows must be 2 or 4");
+    static_assert(R == 1 || R == 2 || R == 4, "TQ2_T down rows must be 1, 2 or 4");
     static_assert(SW == 8 || SW == 16 || SW == 32, "TQ2_T down subwarp must be 8, 16 or 32");
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;

@@ -121,6 +121,19 @@ bool capture(Case& c, int phase, Graph& g) {
     return cuda_ok(cudaGraphInstantiate(&g.exec, g.graph, nullptr, nullptr, 0), "graph instantiate");
 }
 bool launch(const Graph& g, Case& c) { return cuda_ok(cudaGraphLaunch(g.exec, c.stream), "graph launch"); }
+
+bool capture_down_bench(Case& c, int rows, int sw, Graph& g) {
+    if (!cuda_ok(cudaStreamBeginCapture(c.stream, cudaStreamCaptureModeGlobal), "begin direct down capture")) return false;
+    const bool launched = K::native_expert_tq2_gpu_bench_launch_down_rows(
+        rows, sw, 1, c.grp_ptr, c.grp_start, c.n_groups, c.ent_dst, c.hq, c.L, c.out, c.stream);
+    if (!launched) {
+        (void) cudaStreamEndCapture(c.stream, &g.graph);
+        return false;
+    }
+    if (!cuda_ok(cudaStreamEndCapture(c.stream, &g.graph), "end direct down capture")) return false;
+    return cuda_ok(cudaGraphInstantiate(&g.exec, g.graph, nullptr, nullptr, 0), "direct down graph instantiate");
+}
+
 bool time_graph(const Graph& g, Case& c, int iters, float& us, int& executions) {
     constexpr int warmup = 2;
     for (int i = 0; i < warmup; ++i) if (!launch(g, c)) return false;
@@ -204,10 +217,12 @@ bool run_down(Case& c, int rows, int sw, int iters) {
     float bt = 0; int be = 0;
     if (!time_graph(bg, c, iters, bt, be)) return false;
     char rb[8], sb[8]; std::snprintf(rb, sizeof(rb), "%d", rows); std::snprintf(sb, sizeof(sb), "%d", sw);
-    set_env("STRATA_TQ2_GPU_DOWN_ROWS", rb); set_env("STRATA_TQ2_GPU_DOWN_SUBWARP", sb);
+    set_env("STRATA_TQ2_GPU_DOWN_ROWS", rows == 1 ? "0" : rb);
+    set_env("STRATA_TQ2_GPU_DOWN_SUBWARP", sb);
     if (!cuda_ok(cudaMemcpyAsync((uint8_t*) c.scratch + 3 * c.fa, c.hq, hq_bytes, cudaMemcpyDeviceToDevice, c.stream), "restore tuned hq")) return false;
     K::native_expert_tq2_gpu_reset_stats();
-    if (!capture(c, 2, tg) || !launch(tg, c) ||
+    const bool captured = rows == 1 ? capture_down_bench(c, rows, sw, tg) : capture(c, 2, tg);
+    if (!captured || !launch(tg, c) ||
         !cuda_ok(cudaMemcpy(tuned.data(), c.out, bytes, cudaMemcpyDeviceToHost), "copy tuned down")) return false;
     float tt = 0; int te = 0;
     if (!time_graph(tg, c, iters, tt, te)) return false;
@@ -251,7 +266,7 @@ int main(int argc, char** argv) {
         Case c;
         if (!make_case(nt, c)) return 1;
         ok = run_gu(c, iters) && ok;
-        for (int rows : {2, 4}) for (int sw : {8, 16, 32}) ok = run_down(c, rows, sw, iters) && ok;
+        for (int rows : {1, 2, 4}) for (int sw : {8, 16, 32}) ok = run_down(c, rows, sw, iters) && ok;
     }
     std::printf("TQ2_T SM86 sweep %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

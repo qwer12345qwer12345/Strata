@@ -167,6 +167,12 @@ void native_expert_tq2_gpu_reset_stats() noexcept;
 /// kernel: 0 baseline GU, 1 paired GU, 2 baseline down, 3 tuned down (rows/subwarp select the variant).
 bool native_expert_tq2_gpu_kernel_attributes(int kernel, int rows, int subwarp,
                                               NativeExpertTq2GpuKernelAttributes* out) noexcept;
+/// Benchmark-only direct launch for the R=1/2/4 x Subwarp=8/16/32 CUDA Graph sweep; bypasses env dispatch.
+bool native_expert_tq2_gpu_bench_launch_down_rows(int rows, int subwarp, int64_t grid_groups,
+                                                   const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                                   const int32_t* n_groups, const int32_t* ent_dst, const void* hq,
+                                                   const NativeExpertLayout& L, float* out, void* stream) noexcept;
+
 
 /// APR (prism.hadamard): y = H_block (signs * x) per block of `block` values of each of `rows` rows of `width`
 /// (x == y allowed).  `signs`: a device vector of `width` signs, or nullptr (identity).  The same floats as the CPU's
