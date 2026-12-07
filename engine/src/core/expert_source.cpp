@@ -5450,6 +5450,7 @@ bool ExpertDispatch::finish_inclusive_fetch(std::string& err) {
         res_dirty = true;
         plan->fetch_pending_overwrite = false;
     }
+    if (plan && plan->fetch_window_complete) fetch_dampener.complete(plan->fetch_window_epoch);
     if (fetch_diag.epoch && fetch_diag.epoch != fetch_diag_emitted) {
         fetch_diag.emit();
         fetch_diag_emitted = fetch_diag.epoch;
@@ -5656,6 +5657,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.fetch_diag.begin(d.plan->fetch_window_epoch);
         d.fetch_dampener.begin(d.plan->fetch_window_epoch);
     }
+    // Use the very same routed-entry counters as DONE hits/lookups, not distinct jobs.
+    const bool p2_observe = d.fetch_dampener.warmup_enabled() && d.plan && d.plan->fetch_window_active;
+    const auto p2_hits0 = d.cache_hits;
+    const auto p2_look0 = d.cache_hits + d.cache_admitted + d.cache_refused;
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) {
@@ -5686,10 +5691,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (first_of[i] == i) {
                 distinct[nd++] = i;
                 const int32_t e = ids[i];
-                // Primary VRAM residency, once per distinct expert per physical-layer visit.
-                // Both loop passes are real work; only dampener promotion evidence deduplicates across passes.
-                if (d.fetch_dampener.warmup_enabled() && d.plan->fetch_window_active && e >= 0 && e < d.n_expert)
-                    d.fetch_dampener.observe_residency(d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0);
                 if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
                     !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
             }
@@ -5886,7 +5887,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++d.fetch_diag.fetch_skipped_unsafe_overwrite;
                     continue;
                 }
-                if (!d.fetch_dampener.reserve(bb, d.fetch_resident, d.fetch_resident && na == 0)) {
+                if (!d.fetch_dampener.reserve(bb, d.fetch_resident, d.fetch_resident && na == 0, d.fetch_inclusive)) {
                     ++d.fetch_diag.dampened;
                     continue;
                 }
@@ -6247,6 +6248,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const int64_t e = ids[i];
         if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
     }
+    if (p2_observe)
+        d.fetch_dampener.observe_counts(static_cast<std::uint64_t>(d.cache_hits - p2_hits0),
+            static_cast<std::uint64_t>(d.cache_hits + d.cache_admitted + d.cache_refused - p2_look0));
     d.multi_misses += njobs;
     ++d.layers;
     d.experts += n_tok * k;
