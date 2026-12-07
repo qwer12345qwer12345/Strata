@@ -10,7 +10,11 @@ using namespace strata::kernels::cpu;
 using namespace strata::kernels::cpu::tq_detail;
 int main(int argc, char** argv) {
     if (!cpu_avx2_ok() || !cpu_avxvnni_ok()) { std::puts("SKIP: AVX-VNNI required"); return 77; }
+    // Environment switches are cached: baseline and candidate run in separate processes.
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    const bool dump = argc > 2 && std::strcmp(argv[1], "--dump") == 0;
+    std::FILE* file = dump ? std::fopen(argv[2], "wb") : nullptr;
+    if (dump && !file) return 2;
     const int rows = bench ? 32768 : 7;
     const int16_t* tab = tq_state_table();
     static TqAct act[6];
@@ -43,6 +47,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr,"Mismatch n=%d nt=%d rows=[%d,%d)\n",n,nt,r0,r1); return 1;
                 }
             }
+            if (file && std::fwrite(y.data(), sizeof(float), y.size(), file) != y.size()) { std::fclose(file); return 2; }
             if(bench) {
                 for(int j=0;j<2;++j) tq_rows_avx2(8,tab,w.data(),rb,n,a,nt,yp,0,rows);
                 auto start=std::chrono::steady_clock::now();
@@ -52,5 +57,6 @@ int main(int argc, char** argv) {
             }
         }
     }
+    if (file && std::fclose(file)) return 2;
     std::puts("TQ2_T scalar/dispatch memcmp PASS"); return 0;
 }
