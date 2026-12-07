@@ -21,7 +21,7 @@ struct FetchDampenerConfig {
     P2RecoveryConfig recovery;
     std::uint64_t steady_slots = 0, background_bytes = 0;
     // Only the actual Inclusive path can redirect already scheduled H2D into a slot.
-    void configure_recovery(bool inclusive, std::uint64_t resident_slots, double probe_gbps) {
+    void configure_recovery(bool inclusive, std::uint64_t resident_slots) {
         if (!on || !warmup_windows) return;
         const auto positive = [](const char* name) { return p2_fraction(std::getenv(name), 0, std::numeric_limits<double>::max()); };
         const auto fast = positive("STRATA_ADAPT_DAMP_FAST_WINDOWS");
@@ -31,14 +31,15 @@ struct FetchDampenerConfig {
         const auto turnover = p2_fraction(std::getenv("STRATA_ADAPT_DAMP_STEADY_TURNOVER"), 0, 1);
         const auto slack = positive("STRATA_ADAPT_DAMP_PCIE_SLACK_US");
         const auto measured = positive("STRATA_ADAPT_DAMP_H2D_GBPS");
-        if (inclusive && resident_slots && fast && slow && drop && resume && turnover && *turnover > 0 && slack) {
+        if (inclusive && resident_slots && fast && slow && drop && resume && turnover && *turnover > 0 && slack &&
+            (*slack == 0 || (measured && *measured > 0))) {
             recovery = {warmup_windows, *fast, *slow, *drop, *resume};
             steady_slots = p2_floor_u64(static_cast<double>(resident_slots) * *turnover);
-            background_bytes = p2_background_bytes(measured.value_or(probe_gbps), *slack);
+            background_bytes = p2_background_bytes(measured.value_or(0), *slack);
         }
         if (!recovery.valid() || !steady_slots) {
             recovery = {};
-            std::fprintf(stderr, "strata: P2 recovery disabled: requires active Inclusive Host, valid fast/slow/drop/resume, steady turnover and PCIe slack; legacy dampener retained\n");
+            std::fprintf(stderr, "strata: P2 recovery disabled: requires active Inclusive Host, valid fast/slow/drop/resume, steady turnover and PCIe slack (positive slack requires measured H2D rate); legacy dampener retained\n");
         }
     }
     static bool enabled() {
@@ -137,7 +138,8 @@ public:
         if (!enabled()) return true;
         if (!epoch_ || (copyback && blob > std::numeric_limits<std::uint64_t>::max() / 2)) return false;
         const auto cost = copyback ? blob * 2 : blob;
-        if (warmup_enabled() && !copyback && !new_sync) {
+        if (warmup_enabled()) {
+            if (copyback || new_sync) return false; // Inclusive recovery is H2D-only.
             // Redirecting an already scheduled H2D has zero incremental link bytes.
             // Separate adaptive transfers consume only the explicitly supplied H2D slack.
             if (!relaxed() && swaps_ >= cfg_.steady_slots) return false;
