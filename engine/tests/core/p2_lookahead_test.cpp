@@ -33,6 +33,27 @@ int main() {
     check(s.reserve({2,1,4,8,64}) == -1);
     s.finish(1,query,miss); // actual consumer completion only
     check(s.reserve({2,1,4,8,64}) == 0);
+    // Simulate a graph consumer that still owns the slot while the dispatcher
+    // sees later doorbells and a concurrent reset request. Only its completion
+    // certificate permits finish(). The graph thread never mutates slot metadata.
+    LookaheadSlots live(1);
+    check(live.reserve(a)==0 && live.take(a,[](int){return true;})==0);
+    std::atomic<bool> reading{false}, release{false}, completed{false};
+    std::thread consumer([&] {
+        reading.store(true,std::memory_order_release);
+        live.request_reset();
+        while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
+        completed.store(true,std::memory_order_release);
+    });
+    while (!reading.load(std::memory_order_acquire)) std::this_thread::yield();
+    for (int i=3;i<64;++i) {
+        live.advance(1,i,[](int){return true;},miss);
+        check(!completed.load(std::memory_order_acquire) && live.reserve(c)==-1);
+    }
+    release.store(true,std::memory_order_release); consumer.join();
+    check(completed.load(std::memory_order_acquire));
+    live.finish(1,[](int){return true;},miss);
+    check(live.reserve(c)==0);
     LookaheadSlots many(128);
     for (int i = 0; i < 128; ++i) {
         LookaheadKey k{3,i,i,0,64};
@@ -55,6 +76,8 @@ int main() {
     gate.tick(); check(gate.allow());
     for (int i=0;i<32;++i) gate.record(true);
     check(gate.allow() && gate.pauses==1);
+    for (int i=0;i<20;++i) { gate.record(false); check(gate.allow()); }
+    gate.record(false); check(!gate.allow() && gate.pauses==2);
     for (std::size_t w : {1u,4u,19u,24u,65u}) {
         for (std::size_t mod : {0u,16u,63u}) {
             const std::size_t bytes=1200*1024+17, lines=(bytes+mod+63)/64;
@@ -69,6 +92,8 @@ int main() {
                 check(lut_prefetch_shard(false,true,id,w).count==0);
                 check(lut_prefetch_shard(true,false,id,w).count==0);
             }
+            if (w==19 || w==24 || w==65)
+                for (int count : seen) check(count==1);
         }
         std::size_t total=0;
         for (std::size_t id=0;id<w;++id) {
