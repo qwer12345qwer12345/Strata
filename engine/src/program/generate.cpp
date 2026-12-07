@@ -303,10 +303,10 @@ static void adapt_spec_observe(strata::spec::AdaptSpec& ctrl, const strata::spec
     const strata::spec::AdaptSpecSample s{T, accepted, round_ms, cold.bytes, cold.entries, cold.unique};
     const bool learned = ctrl.observe(s, cap);
     if (strata::spec::spec_env_flag("STRATA_ADAPT_SPEC_TRACE"))
-        std::fprintf(stderr, "ADAPT_SPEC T=%d accepted=%d ms=%.3f cold_bytes=%llu cold_entries=%llu cold_union=%llu reuse=%.6f pcie_weight_bytes=%llu learned=%d\n",
+        std::fprintf(stderr, "ADAPT_SPEC T=%d accepted=%d ms=%.3f cold_bytes=%llu cold_entries=%llu cold_union=%llu reuse=%.6f pcie_weight_bytes=%llu dma_requested_bytes=%llu learned=%d\n",
                      T, accepted, round_ms, (unsigned long long) cold.bytes, (unsigned long long) cold.entries,
                      (unsigned long long) cold.unique, strata::spec::AdaptSpec::reuse(s),
-                     (unsigned long long) cold.pcie_bytes, (int) learned);
+                     (unsigned long long) cold.pcie_bytes, (unsigned long long) cold.dma_requested_bytes, (int) learned);
 }
 
 // logprobs=K / allowed=...: one `LP` line for the token just emitted, from `ver`'s head

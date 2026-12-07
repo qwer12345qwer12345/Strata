@@ -5846,7 +5846,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             pt("publish", fetches);
             if (P.publish) P.publish(P.ctx);
             pt("fetch", fetches);
-            if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine, beside the CPU's work
+            if (P.fetch) {
+                // Explicit host-to-device staging requests only. Direct/mapped
+                // PCIe reads are accounted for by kind==1's weight footprint.
+                if (d.adapt_spec_collect && P.pcie_mode == 0 && fetches > 0)
+                    d.adapt_spec_cold.note_dma((uint64_t) fetches, bb);
+                P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);
+            }
         }
     } else {
         for (int64_t i = 0; i < n; ++i) {

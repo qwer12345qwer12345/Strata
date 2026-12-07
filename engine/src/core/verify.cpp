@@ -12,6 +12,7 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/spec/adapt_spec.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
@@ -4154,6 +4155,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // this replay's metadata separately from the mutable lazy-materialization flag.
     fuzzy_last_bitplane_ = ar_off_ ? bitplane_graph_nr_[sel_long_][T] : bitplane_graph_[sel_long_][T];
     fuzzy_logits_ready_ = false;
+    // An opt-in run may be followed by a sampled request on the same captured
+    // graph. Restore the live flag too so its existing sampling/materialization
+    // path does not inherit a previous fuzzy read's clear. Off: old path unchanged.
+    static const bool fuzzy_replay = strata::spec::spec_env_flag("STRATA_FUZZY_VERIFY");
+    if (fuzzy_replay) head_bitplane_used_ = fuzzy_last_bitplane_;
     const bool chain = chain_overlap();
     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
         const OnDevice on_next(next_->device_);

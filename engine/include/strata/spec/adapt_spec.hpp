@@ -19,9 +19,10 @@ inline bool spec_env_flag(const char* name, bool fallback = false) {
 // weights. Count actual classified entries, not estimates based on model averages.
 // kind -1 = CPU, 0 = local VRAM, 1 = PCIe, 2 = peer/remote, -2 = skipped.
 struct ColdExpertStats {
-    std::uint64_t bytes = 0, entries = 0, unique = 0, pcie_bytes = 0;
+    std::uint64_t bytes = 0, entries = 0, unique = 0, pcie_bytes = 0, dma_requested_bytes = 0;
     std::vector<std::uint8_t> seen;
-    void reset() { bytes = entries = unique = pcie_bytes = 0; }
+    void reset() { bytes = entries = unique = pcie_bytes = dma_requested_bytes = 0; }
+    void note_dma(std::uint64_t fetches, std::uint64_t blob_bytes) { dma_requested_bytes += fetches * blob_bytes; }
     void record(std::span<const std::int32_t> ids, std::span<const std::int32_t> kinds,
                 std::size_t n_expert, std::uint64_t blob_bytes) {
         if (ids.size() != kinds.size()) return;
@@ -76,10 +77,14 @@ public:
         return 1.0 - static_cast<double>(s.cold_union)/static_cast<double>(s.cold_entries);
     }
     bool observe(const AdaptSpecSample& s, int cap) {
-        const int i=index(s.rows);
-        if (i < 0 || s.rows > cap || s.accepted < 0 || s.accepted >= s.rows ||
+        if (s.rows < 1 || s.rows > cap || s.accepted < 0 || s.accepted >= s.rows ||
             !std::isfinite(s.round_ms) || s.round_ms <= 0 || s.cold_union > s.cold_entries ||
             (s.cold_bytes != 0 && s.cold_union == 0)) return false;
+        // Confidence may clip a trial to a non-candidate width. Advance the
+        // exploration cadence anyway, without training a nonexistent arm.
+        ++rounds_;
+        const int i=index(s.rows);
+        if (i < 0) return false;
         // Estimated bandwidth cost is a regularizer, not measured transfer time.
         // 16 GiB/s is an experimental tuning constant; natural round_ms is the primary metric.
         const double tokens=static_cast<double>(s.accepted+1);
@@ -89,7 +94,6 @@ public:
         auto& st=stats_[static_cast<std::size_t>(i)];
         st.score=st.count == 0 ? value : 0.8*st.score+0.2*value;
         if (st.count < std::numeric_limits<unsigned>::max()) ++st.count;
-        ++rounds_;
         // Don't switch on a single outlier; require repeated evidence and 5% improvement.
         if (sizes[static_cast<std::size_t>(current_)] > cap) (void)choose(cap);
         const auto& old=stats_[static_cast<std::size_t>(current_)];
