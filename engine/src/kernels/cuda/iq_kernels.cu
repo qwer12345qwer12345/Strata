@@ -3760,6 +3760,10 @@ bool tq_sub8_on() {
     return on && g_stage_grid && !g_no_sub16_gu && !tq_stage_on();
 #endif
 }
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#include "tq2_ampere.cuh"
+#endif
+
 // row chunks per block of the staged trellis gate/up and down kernels (STRATA_TQ_ROWCH, default 4)
 int tq_row_chunks() {
     static const int n = [] {
@@ -4542,6 +4546,26 @@ template<int TG>
 void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
                float* gate, float* up) {
+    if constexpr (TG == 144) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        const int requested = tq2_gpu_gu_pair_mode();
+        if (requested != 0) {
+            if (requested == 1 && tq2_gpu_gu_pair_ok(L)) {
+                const dim3 paired((unsigned) ((L.n_ff + 31) / 32), grid.y);
+                tq2_gpu_gu_pair_kernel<true><<<paired, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                const uint64_t calls = g_tq2_gpu_host_stats.gu_pair_launches.fetch_add(1, std::memory_order_relaxed) + 1;
+                g_tq2_gpu_host_stats.gu_pair_blocks.fetch_add((uint64_t) paired.x * paired.y, std::memory_order_relaxed);
+                if (!g_tq2_gpu_gu_note.exchange(true, std::memory_order_relaxed))
+                    std::fprintf(stderr, "strata tq2-gpu: kernel=tq2_gpu_gu_pair_kernel<144,true> SM86 rows=paired grid=%u x %u shared=4096B group_n<=6 (nt>6 in-kernel fallback) launch=%llu\\n",
+                                 paired.x, paired.y, (unsigned long long) calls);
+                return;
+            }
+            g_tq2_gpu_host_stats.gu_pair_fallback_launches.fetch_add(1, std::memory_order_relaxed);
+            if (!g_tq2_gpu_fallback_note.exchange(true, std::memory_order_relaxed))
+                std::fprintf(stderr, "strata tq2-gpu: GU_PAIR requested but not dispatched (mode=%d, sm86/shape/legacy/staging guard); using baseline launch_gu<144>\\n", requested);
+        }
+#endif
+    }
     // the sub-16 rows (row_dot_80_sub16) assume 80 dots per row: (n_embd / qk) * ipb == 80. The APR trellis types
     // (qk 128, ipb 8: 160 dots at n_embd 2560) take the full-warp multi kernel, as before the sub-16 kernels.
     const bool g_no_sub16_gu = ::strata::kernels::g_no_sub16_gu || (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb != 80;
@@ -4623,6 +4647,32 @@ template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                  float* out) {
+    if constexpr (TD == 144) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        const int rows = tq2_gpu_down_rows_mode();
+        const int subwarp = tq2_gpu_down_subwarp_mode();
+        if (rows != 0) {
+            if ((rows == 2 || rows == 4) && (subwarp == 8 || subwarp == 16 || subwarp == 32) && tq2_gpu_down_rows_ok(L)) {
+                dim3 tuned;
+                if (rows == 2 && subwarp == 8) tuned = tq2_gpu_launch_down_rows<2, 8>(grid.y, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else if (rows == 2 && subwarp == 16) tuned = tq2_gpu_launch_down_rows<2, 16>(grid.y, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else if (rows == 2 && subwarp == 32) tuned = tq2_gpu_launch_down_rows<2, 32>(grid.y, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else if (rows == 4 && subwarp == 8) tuned = tq2_gpu_launch_down_rows<4, 8>(grid.y, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else if (rows == 4 && subwarp == 16) tuned = tq2_gpu_launch_down_rows<4, 16>(grid.y, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else tuned = tq2_gpu_launch_down_rows<4, 32>(grid.y, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                const uint64_t calls = g_tq2_gpu_host_stats.down_rows_launches.fetch_add(1, std::memory_order_relaxed) + 1;
+                g_tq2_gpu_host_stats.down_rows_blocks.fetch_add((uint64_t) tuned.x * tuned.y, std::memory_order_relaxed);
+                if (!g_tq2_gpu_down_note.exchange(true, std::memory_order_relaxed))
+                    std::fprintf(stderr, "strata tq2-gpu: kernel=tq2_gpu_down_rows_kernel<144,R=%d,SW=%d> SM86 rows_per_CTA=%u grid=%u x %u shared=6976B launch=%llu\\n",
+                                 rows, subwarp, (unsigned) ((256 / subwarp) * rows), tuned.x, tuned.y, (unsigned long long) calls);
+                return;
+            }
+            g_tq2_gpu_host_stats.down_rows_fallback_launches.fetch_add(1, std::memory_order_relaxed);
+            if (!g_tq2_gpu_fallback_note.exchange(true, std::memory_order_relaxed))
+                std::fprintf(stderr, "strata tq2-gpu: DOWN_ROWS requested but not dispatched (rows=%d subwarp=%d, sm86/shape/legacy/staging guard); using baseline launch_down<144>\\n", rows, subwarp);
+        }
+#endif
+    }
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels || split_off<TD>()) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if constexpr (kTqType<TD>) {   // the trellis down types: the codebook staged where tq_stage_on() or tq_sub8_on()
