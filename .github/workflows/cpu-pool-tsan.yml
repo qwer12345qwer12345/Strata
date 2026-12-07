@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: cpu-pool-tsan-\${{ github.ref }}
+  group: cpu-pool-tsan-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
