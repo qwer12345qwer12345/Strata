@@ -63,11 +63,14 @@ int main() {
     cfg.steady_slots=2; cfg.background_bytes=2*blob;
     FetchDampener d; d.configure(48*384,cfg); d.begin(1); d.observe(0); d.observe(0);
     check(d.relaxed() && d.candidate(0));
+    d.admitted(0,1); d.observe(1);
+    check(d.evictable(0) && d.candidate(1) && d.victim(0,3,true)==3);
     for (int i=0; i<10; ++i) check(d.reserve(blob,false,false,true));
     check(d.reserve(blob,false,false) && d.reserve(blob,false,false) && !d.reserve(blob,false,false));
     check(!d.reserve(blob,true,true));
     d.observe_counts(72,100); d.complete(1); d.complete(1); d.begin(2);
     check(d.relaxed()); d.observe_counts(72,100); d.complete(2); d.begin(3); check(!d.relaxed());
+    check(!d.evictable(0) && !d.candidate(1) && d.victim(0,3,true)>3);
     check(d.reserve(blob,false,false,true) && d.reserve(blob,false,false,true) && !d.reserve(blob,false,false,true));
     d.observe_counts(62,100); d.complete(3); d.begin(4); check(d.relaxed());
     cfg.recovery={}; d.configure(4,cfg); d.begin(1); d.observe(0); d.observe(0); check(!d.candidate(0));
