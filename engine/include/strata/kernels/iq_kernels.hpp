@@ -177,6 +177,12 @@ bool native_expert_tq2_gpu_bench_launch_down_baseline(int64_t grid_groups,
                                                        const unsigned long long* grp_ptr, const int32_t* grp_start,
                                                        const int32_t* n_groups, const int32_t* ent_dst, const void* hq,
                                                        const NativeExpertLayout& L, float* out, void* stream) noexcept;
+/// Benchmark-only wrapper around the real launch_down<144> environment dispatch.
+bool native_expert_tq2_gpu_bench_launch_down_dispatch(int64_t grid_groups,
+                                                       const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                                       const int32_t* n_groups, const int32_t* ent_dst, const void* hq,
+                                                       const NativeExpertLayout& L, float* out, void* stream) noexcept;
+
 
 
 

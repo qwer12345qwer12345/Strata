@@ -146,6 +146,17 @@ bool capture_down_bench(Case& c, int rows, int sw, const void* hq, Graph& g) {
     if (!cuda_ok(cudaStreamEndCapture(c.stream, &g.graph), "end direct down capture")) return false;
     return cuda_ok(cudaGraphInstantiate(&g.exec, g.graph, nullptr, nullptr, 0), "direct down graph instantiate");
 }
+bool capture_down_dispatch(Case& c, const void* hq, Graph& g) {
+    if (!cuda_ok(cudaStreamBeginCapture(c.stream, cudaStreamCaptureModeGlobal), "begin dispatch down capture")) return false;
+    const bool launched = K::native_expert_tq2_gpu_bench_launch_down_dispatch(
+        1, c.grp_ptr, c.grp_start, c.n_groups, c.ent_dst, hq, c.L, c.out, c.stream);
+    if (!launched) {
+        (void) cudaStreamEndCapture(c.stream, &g.graph);
+        return false;
+    }
+    if (!cuda_ok(cudaStreamEndCapture(c.stream, &g.graph), "end dispatch down capture")) return false;
+    return cuda_ok(cudaGraphInstantiate(&g.exec, g.graph, nullptr, nullptr, 0), "dispatch down graph instantiate");
+}
 bool capture_down_baseline(Case& c, const void* hq, Graph& g) {
     if (!cuda_ok(cudaStreamBeginCapture(c.stream, cudaStreamCaptureModeGlobal), "begin baseline down capture")) return false;
     const bool launched = K::native_expert_tq2_gpu_bench_launch_down_baseline(
@@ -262,7 +273,9 @@ bool run_down(Case& c, int rows, int sw, int iters) {
     set_env("STRATA_TQ2_GPU_DOWN_ROWS", rows == 1 ? "0" : rb);
     set_env("STRATA_TQ2_GPU_DOWN_SUBWARP", sb);
     K::native_expert_tq2_gpu_reset_stats();
-    if (!capture_down_bench(c, rows, sw, hq, tuned) || !launch(tuned, c) || !wait_stream(c) ||
+    const bool tuned_captured = rows == 1 ? capture_down_bench(c, rows, sw, hq, tuned)
+                                         : capture_down_dispatch(c, hq, tuned);
+    if (!tuned_captured || !launch(tuned, c) || !wait_stream(c) ||
         !cuda_ok(cudaMemcpy(to.data(), c.out, bytes, cudaMemcpyDeviceToHost), "copy tuned down")) return false;
     float tt = 0; int te = 0;
     if (!time_graph(tuned, c, iters, tt, te)) return false;

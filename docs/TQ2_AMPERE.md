@@ -126,6 +126,8 @@ environment switch continues to expose R=2/4); R=2/4 are the production opt-ins:
 All Down variants process entries in chunks of up to four. The benchmark first
 captures phase-1 SwiGLU to materialize the exact q8_1 Down input, then times
 the audited baseline Down kernel and each tuned Down kernel in separate graphs.
+R=2/4 uses the production launch_down<144> environment dispatch; R=1 uses
+the benchmark-only direct launcher.
 It asserts exactly nt paired GU entries for nt<=6, nt GU fallback entries for
 nt=8, and nt Down entries per graph replay.
 

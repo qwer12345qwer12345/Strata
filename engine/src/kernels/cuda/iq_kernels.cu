@@ -6983,6 +6983,27 @@ bool native_expert_tq2_gpu_bench_launch_down_baseline(
 #endif
 }
 
+bool native_expert_tq2_gpu_bench_launch_down_dispatch(
+    int64_t grid_groups, const unsigned long long* grp_ptr, const int32_t* grp_start,
+    const int32_t* n_groups, const int32_t* ent_dst, const void* hq,
+    const NativeExpertLayout& L, float* out, void* stream) noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (grid_groups <= 0) return false;
+    const int row_tiles = (int) ((L.n_embd + 31) / 32);
+    const int row_chunks = tq_row_chunks();
+    const dim3 grid((unsigned) ((row_tiles + row_chunks - 1) / row_chunks), (unsigned) grid_groups);
+    launch_down<144>(grid, (cudaStream_t) stream, grp_ptr, grp_start, n_groups, ent_dst,
+                     (const block_q8_1*) hq, L, out);
+    const cudaError_t launch_error = cudaPeekAtLastError();
+    if (launch_error != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return true;
+#else
+    (void) grid_groups; (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent_dst;
+    (void) hq; (void) L; (void) out; (void) stream;
+    return false;
+#endif
+}
+
 void native_expert_set_mode(int mode, int phase) {
 #if STRATA_EXP_LAYOUTS
     g_exp_mode = mode;
