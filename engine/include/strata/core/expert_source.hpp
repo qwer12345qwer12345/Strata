@@ -402,10 +402,6 @@ private:
 /// after the ring and published before the CPU starts its own share.  Groups of entries that share a blob; the
 /// blob is a VRAM slot or a pinned host blob read over PCIe.
 struct GpuPlanSink {
-    // P2 serial verifier: borrowed only for the current pool callback; host-only.
-    float* p2_weights = nullptr; // original mapped route, returned in place before CPU completion
-    p2::RuntimeStats* p2_stats = nullptr;
-    bool p2_protect = false;
     int32_t* counts = nullptr;             ///< [0] groups, [1] entries
     int32_t* start = nullptr;              ///< cap + 1
     int32_t* dst = nullptr;                ///< cap: the entry's row of parts (token * k + j)
@@ -442,6 +438,11 @@ struct GpuPlanSink {
     bool fetch_window_complete = false, fetch_pending_overwrite = false;
     uint64_t fetch_window_epoch = 0;
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
+    // P2 serial verifier: borrowed only for the current pool callback; host-only.
+    float* p2_weights = nullptr; // original mapped route, returned in place before CPU completion
+    p2::RuntimeStats* p2_stats = nullptr;
+    bool p2_protect = false;
+    bool p2_prior_active = false; // certify final-visit fetch overwrite when routing reads device residency
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
