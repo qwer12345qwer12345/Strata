@@ -3237,7 +3237,7 @@ struct PcieAuto {
         const double f = strata::core::p2_pcie_share(link_gbps, pcie_pool_k(r) * r, pcie_share_max(), scale);
         *tc_us = tc;
         *rate = r;
-        return std::fabs(f - cur) < (scale == 1.0 ? 0.025 : 1.0 / 256.0) ? -1.0 : f;
+        return std::fabs(f - cur) < (inclusive_scale == 1.0 ? 0.025 : 1.0 / 256.0) ? -1.0 : f;
     }
 };
 
@@ -12573,8 +12573,13 @@ int main(int argc, char** argv) {
                                       std::numeric_limits<double>::max()).value_or(1.0);
     const double p2_link_cap = strata::core::p2_fraction(std::getenv("STRATA_PCIE_INCLUSIVE_LINK_CAP_GBPS"), 0.0,
                                std::numeric_limits<double>::max()).value_or(0.0);
-    const bool p2_active = src.inclusive_host_active() && !pcie_given && o.pcie_frac_auto;
+    const bool p2_active = src.inclusive_host_active() && !pcie_given && o.pcie_frac_auto && !pcie_balance();
     const double p2_scale = strata::core::p2_link_scale(o.pcie_probe_gbps, p2_requested_scale, p2_link_cap, p2_active);
+    // The native-pack startup rule is link-proportional below 20 GB/s.
+    // Preserve its original pack-specific base rather than substituting the CPU-pool rule.
+    if (p2_scale > 1.0 && native_pack)
+        o.pcie_frac *= pcie_frac_for_gbps(o.pcie_probe_gbps * p2_scale, 1.0) /
+                       pcie_frac_for_gbps(o.pcie_probe_gbps, 1.0);
     // (the arena mode has no RAM copy to exchange with: its experts are always in RAM, the tier only copies them in)
     if (o.adapt_async && !src.complement_ready() && srcp != &arena_src) adapt_async_off("the resident RAM mode is not running");
     // pp-opt: with the file tier unbuffered, the mapped view of experts.bin is only a fallback from here on - and while
@@ -15524,6 +15529,10 @@ int main(int argc, char** argv) {
                 auto damp_cfg = strata::core::FetchDampenerConfig::from_env();
                 damp_cfg.configure_recovery(drive.d.fetch_inclusive, static_cast<std::uint64_t>(xcache.slots()), o.pcie_probe_gbps);
                 drive.d.fetch_dampener.configure(host_res.size(), damp_cfg);
+                if (drive.d.fetch_dampener.warmup_enabled())
+                    std::fprintf(stderr, "strata: P2 recovery fast_half_life=%.6g slow_half_life=%.6g relative_drop=%.6g relative_resume=%.6g steady_slots=%llu extra_h2d_bytes=%llu\n",
+                                 damp_cfg.recovery.fast, damp_cfg.recovery.slow, damp_cfg.recovery.drop, damp_cfg.recovery.resume,
+                                 (unsigned long long)damp_cfg.steady_slots, (unsigned long long)damp_cfg.background_bytes);
                 drive.d.plan->fetch_tracking = drive.d.fetch_inclusive || drive.d.fetch_dampener.enabled() ||
                     strata::core::FetchWindowDiag::enabled();
                 if (drive.d.fetch_dampener.enabled())
@@ -25630,11 +25639,6 @@ int main(int argc, char** argv) {
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         drive.d.plan = ver.plan_sink();
-        if (p2_scale > 1.0 && native_pack)
-            o.pcie_frac = pcie_frac_for_gbps(o.pcie_probe_gbps * p2_scale,
-                strata::pcie_start_frac(!strata::kernels::cpu::expert_layout().fmt.empty() &&
-                    strata::kernels::cpu::expert_layout().fmt[0].gu_type == 40, native_pack,
-                    pcie_share_gfx12_default(), false, strata::qwen_defaults_026()));
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
@@ -25703,6 +25707,10 @@ int main(int argc, char** argv) {
                 auto damp_cfg = strata::core::FetchDampenerConfig::from_env();
                 damp_cfg.configure_recovery(drive.d.fetch_inclusive, static_cast<std::uint64_t>(xcache.slots()), o.pcie_probe_gbps);
                 drive.d.fetch_dampener.configure(host_res.size(), damp_cfg);
+                if (drive.d.fetch_dampener.warmup_enabled())
+                    std::fprintf(stderr, "strata: P2 recovery fast_half_life=%.6g slow_half_life=%.6g relative_drop=%.6g relative_resume=%.6g steady_slots=%llu extra_h2d_bytes=%llu\n",
+                                 damp_cfg.recovery.fast, damp_cfg.recovery.slow, damp_cfg.recovery.drop, damp_cfg.recovery.resume,
+                                 (unsigned long long)damp_cfg.steady_slots, (unsigned long long)damp_cfg.background_bytes);
                 drive.d.plan->fetch_tracking = drive.d.fetch_inclusive || drive.d.fetch_dampener.enabled() ||
                     strata::core::FetchWindowDiag::enabled();
                 if (drive.d.fetch_dampener.enabled())
