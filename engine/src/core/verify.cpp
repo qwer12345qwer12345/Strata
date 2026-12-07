@@ -1600,7 +1600,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         err = "verify: P2 unsupported graph or legacy routing conflict"; return false;
     }
     const bool p2_miss = p2_cfg.miss_on && !ar_on();
-    const bool p2_prior = p2_cfg.prior_on && !ar_on();
+    [[maybe_unused]] const bool p2_prior = p2_cfg.prior_on && !ar_on();
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
@@ -4473,6 +4473,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const auto& p2_cfg = p2::runtime_config();
         if (p2_cfg.prior_on && h_p2_prior_ != nullptr && !ar_on())
             for (int t = tb; t < tb+n; ++t) p2_stats_.add(h_p2_prior_[t]);
+        if (p2_cfg.prior_on) sink_.p2_prior_active = !ar_on();
         if (p2_cfg.miss_on && !ar_on()) {
             sink_.p2_weights = h_w_ + (size_t) tb * ss.k;
             sink_.p2_stats = &p2_stats_;
@@ -4482,6 +4483,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+        if (p2_cfg.prior_on) sink_.p2_prior_active = false;
         if (p2_cfg.miss_on) {
             sink_.p2_weights = nullptr;
             sink_.p2_stats = nullptr;
