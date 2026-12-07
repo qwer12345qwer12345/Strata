@@ -161,12 +161,15 @@ def probe_archive(opener, endpoint, timeout):
 
 
 def serve_trial(root, trial, folder, end, result, *, workloads=None, archive_probe=False,
-                expected_drafter="dflash2", measure_request=None):
+                expected_drafter="dflash2", measure_request=None, trace_windows=True, launcher_prefix=(), request_timeout_s=80,
+                archive_after_case=None):
     profile = folder / 'profile.json'
     trace = folder / 'spec.trace'
     finished_cases = []
-    if workloads:
+    if workloads and trace_windows:
         trial['env']['STRATA_SPEC_TRACE'] = str(trace)
+    else:
+        trial['env']['STRATA_SPEC_TRACE'] = ''
     if archive_probe:
         archive = folder / 'archive'
         archive.mkdir()
@@ -182,7 +185,7 @@ def serve_trial(root, trial, folder, end, result, *, workloads=None, archive_pro
     stop = threading.Event()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with (folder / 'server.log').open('wb') as server_log:
-        proc = subprocess.Popen([sys.executable, str(root / 'strata.py'), 'serve', '--profile', str(profile),
+        proc = subprocess.Popen([*launcher_prefix, sys.executable, str(root / 'strata.py'), 'serve', '--profile', str(profile),
                                  '--ready-file', str(ready), '--shutdown-timeout', '6'],
                                 cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=server_log,
                                 stderr=subprocess.STDOUT, start_new_session=True)
@@ -235,7 +238,7 @@ def serve_trial(root, trial, folder, end, result, *, workloads=None, archive_pro
                     raise TimeoutError('trial exceeded its budget')
                 offset = log.stat().st_size
                 started_ns = time.monotonic_ns() if measure_request else None
-                row = run_case(endpoint, name, prompt, tokens, log, min(80 if workloads else 45, remaining), open_request=opener.open)
+                row = run_case(endpoint, name, prompt, tokens, log, min(request_timeout_s if workloads else 45, remaining), open_request=opener.open)
                 if measure_request:
                     row['cpu_package_energy'] = measure_request(started_ns, time.monotonic_ns(), row['timings']['predicted_n'])
                 wait_until = min(end, time.monotonic() + 1.0)
@@ -249,6 +252,9 @@ def serve_trial(root, trial, folder, end, result, *, workloads=None, archive_pro
                         break
                     time.sleep(0.03)
                 match = WINDOW.search(detail)
+                ple_avg = re.search(r'PLE this request:.*?avg_read=(\d+) us', detail)
+                if ple_avg:
+                    row['ple_avg_read_us'] = int(ple_avg.group(1))
                 if match:
                     row.update(verify_rounds=int(match[1]), verify_width_mean=float(match[2]),
                                tokens_per_round=float(match[3]), ms_per_round=float(match[4]))
@@ -288,6 +294,8 @@ def serve_trial(root, trial, folder, end, result, *, workloads=None, archive_pro
                                              'VISION_LEASE state=', 'strata serve: slot', 'TQ Ampere'))][-24:]
                 result[name] = row
                 finished_cases.append(name)
+                if archive_probe and name == archive_after_case:
+                    result['archive_initial_save'] = probe_archive(opener, endpoint, min(end-time.monotonic(), 180))
                 if workloads:
                     if row['expert_file_reads'] != 0:
                         raise RuntimeError(f'{name}: zero expert file reads could not be confirmed')
@@ -302,7 +310,7 @@ def serve_trial(root, trial, folder, end, result, *, workloads=None, archive_pro
             if archive_probe:
                 remaining = end - time.monotonic()
                 if remaining > 0:
-                    result['archive_save'] = probe_archive(opener, endpoint, min(remaining, 30))
+                    result['archive_save'] = probe_archive(opener, endpoint, min(remaining, 180))
             if not workloads and (row['expert_file_reads'] != 0 or row['timings']['predicted_n'] < OUTPUT_TOKENS * 0.75):
                 raise RuntimeError('timed output was too short or zero expert file reads could not be confirmed')
             result['status'] = 'measured'
@@ -318,7 +326,7 @@ def serve_trial(root, trial, folder, end, result, *, workloads=None, archive_pro
                 free = re.findall(r'capturing the \d+-token window \((\d+) MiB of VRAM free\)', text)
                 if free:
                     result['min_pre_capture_vram_free_mib'] = min(map(int, free))
-            if workloads and trace.is_file():
+            if workloads and trace_windows and trace.is_file():
                 try:
                     attach_window_latency(trace, finished_cases, result)
                 except (OSError, ValueError) as exc:

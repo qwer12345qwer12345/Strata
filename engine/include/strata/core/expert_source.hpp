@@ -22,6 +22,9 @@
 #pragma once
 
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/inclusive_host.hpp"
+#include "strata/core/fetch_dampener.hpp"
+#include "strata/core/fetch_window_diag.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
@@ -429,6 +432,10 @@ struct GpuPlanSink {
     float* hit_out_dev = nullptr;   ///< device address of this group's hit_out buffer on the primary GPU (P2P peer scatter)
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
+    // Serial Verify-window metadata, host only. Never part of the mapped GPU plan.
+    bool fetch_tracking = false, fetch_window_active = false, fetch_overwrite_safe = false;
+    bool fetch_window_complete = false, fetch_pending_overwrite = false;
+    uint64_t fetch_window_epoch = 0;
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
 };
 
@@ -689,6 +696,12 @@ struct ExpertDispatch {
     /// of staging - a swap with no RAM read of its own.  `res_mut` is `host_res`, written here (and listed in
     /// `res_dirty_idx`); `in_flight`: experts the adaptive tier is copying in.
     int fetch_admit = 0;
+    bool fetch_inclusive = false;
+    InclusiveSlotUpdates inclusive_updates;
+    FetchDampener fetch_dampener;
+    FetchWindowDiag fetch_diag;
+    uint64_t fetch_diag_emitted = 0;
+    bool finish_inclusive_fetch(std::string& err);
     bool fetch_resident = false;          ///< resident-RAM mode: direct admissions must exchange complementary ownership
     bool fetch_exchange_active = false;   ///< staged exchanges belong to this verifier window, not the adaptive tier
     float fetch_min = 1.0f, fetch_margin = 0.5f;
@@ -812,7 +825,7 @@ public:
         const ExpertCache& cache, std::string& err, bool pin = true,
         const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
-        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr);
+        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool inclusive = false);
     /// A layer split: the prompt path borrows the TAIL SLOTS of every stage's cache - CUDA0's own part
     /// first, then every stage in order.  Set these BEFORE `pin_cache_complement` to keep those slots' experts
     /// in the RAM copy too: each region lists its stage's (layer, expert) pairs, the highest cache slot first,
@@ -833,6 +846,7 @@ public:
     uint64_t resident_bytes() const { return complement_bytes_; }
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_ready() const { return complement_ready_; }
+    bool inclusive_host_active() const { return inclusive_host_; }
     uint64_t locked_bytes() const { return complement_locked_; }
     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
@@ -1309,6 +1323,7 @@ private:
     uint64_t complement_pin_limit_ = 0;
     uint64_t complement_lock_off_ = 0;        ///< the working-set lock covers [lock_off, lock_off + locked)
     bool complement_ready_ = false;
+    bool inclusive_host_ = false;
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region

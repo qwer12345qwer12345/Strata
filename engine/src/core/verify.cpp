@@ -59,6 +59,7 @@
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/core/dispatch_stats.hpp"
+#include "strata/core/loop_slot_lifecycle.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/native_qsa.hpp"
@@ -4070,6 +4071,15 @@ static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const i
 
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
+    if (sink_.fetch_pending_overwrite) std::abort(); // previous direct overwrite was not published
+    sink_.fetch_window_active = sink_.fetch_overwrite_safe = sink_.fetch_window_complete = false;
+    struct FetchWindowGuard {
+        GpuPlanSink& sink;
+        ~FetchWindowGuard() {
+            sink.fetch_window_active = sink.fetch_overwrite_safe = false;
+            if (sink.fetch_pending_overwrite && !sink.fetch_window_complete) std::abort();
+        }
+    } fetch_guard{sink_};
     const bool measure = spec_measure_;
     // Clear this borrow and propagated stage borrows on every exit.
     struct ProposalBorrow {
@@ -4304,6 +4314,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
     const auto run_plan = cvis != nullptr ? cvis->steps : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
     const int64_t steps = (int64_t) run_plan.size() * G;
+    LoopSlotLifecycle fetch_lifecycle;
+    if (sink_.fetch_tracking) {
+        sink_.fetch_window_active = true;
+        ++sink_.fetch_window_epoch;
+        fetch_lifecycle.begin(run_plan, (size_t)g.n_layers, G,
+                              cvis == nullptr && next_ == nullptr && lb_ == 0 && le_ == g.n_layers &&
+                              !batch_rec_ && !device_plan_ && !device_hits_active() && !ar_on() &&
+                              !peer_autonomous_ && !mk_in_graph_);
+    }
     if (ar_on() && !test_stall) {
         if (flag_raised) {
             // up before the launch (early_ple_flag_mode)
@@ -4404,6 +4423,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             !adapt_gate_wait((int32_t) l, err)) return false;
         cur_layer_ = want - 1;
         set_plan_slot(grp);
+        sink_.fetch_overwrite_safe = sink_.fetch_window_active &&
+            fetch_lifecycle.safe((size_t)(k / G), l);
         sink_.want_flag = (k == 0 && do_ple) ? 0u : want;
         sink_.peer_signals_flag = false;
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
@@ -4670,6 +4691,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (cvis == nullptr || cvis->owner_first) ++windows;
     progress_at("decode");
     progress_beat();
+    // Success only after the existing graph fence and all subsequent checks.
+    sink_.fetch_window_complete = true;
     return true;
 }
 
@@ -4726,6 +4749,7 @@ void Verifier::set_plan_slot(int grp) {
     const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
+    sink_.fetch_overwrite_safe = false; // only Verifier::run can arm a certified final visit
     sink_.device_hits_only = !last_batch_ && device_hits_active();
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;

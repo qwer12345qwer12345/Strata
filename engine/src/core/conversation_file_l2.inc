@@ -295,6 +295,7 @@ private:
         if (records_.size() > 256) records_.pop_front();   // 上限 256 代 (滚动)
     }
     void loop() {
+        ::strata::platform::explicit_thread_affinity("STRATA_L2_WRITER_CPUS", "strata-l2write");
         for (;;) {
             WriterJob job;
             {

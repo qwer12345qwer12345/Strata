@@ -55,6 +55,7 @@
 #include "strata/core/lookup_default.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/platform/explicit_thread_affinity.hpp"
 #include "../core/conversation_file_l2.inc"   // L2 2.0: writer ?? (v3 ; 4 )
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -719,6 +720,11 @@ template <class Swap, class Locate>
 bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector<int32_t>& host_res,
                           int64_t n_expert, std::vector<Swap>& swaps, Locate locate) {
     if (!src.complement_ready() || swaps.empty()) return true;
+    if (src.inclusive_host_active()) {
+        for (const Swap& s : swaps)
+            if (!src.has_resident(s.layer, s.in) || !src.has_resident(s.layer, s.out)) return false;
+        return true; // H2D only: both immutable host copies already exist
+    }
     struct Staged { int32_t layer, in, out; int64_t q; };
     std::vector<Staged> staged;
     std::vector<SwapHome> used;
@@ -1677,6 +1683,7 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
     const double before_ms = t->d.ms_run;
     const int64_t before_jobs = t->d.multi_misses;
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out, arithmetic);
+    if (t->d.failed && !t->d.inclusive_updates.empty()) std::abort();
     if (t->collect_cpu_cost && layer >= 0 && (size_t) layer < t->cpu_cost_jobs.size()) {
         const int64_t jobs = t->d.multi_misses - before_jobs;
         if (jobs > 0) {
@@ -12349,7 +12356,26 @@ int main(int argc, char** argv) {
 #endif
         const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
         src.budget_is_automatic(ram_fallback_resident);   // its clamp line then names no flag
-        bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
+        bool resident_ok = false;
+        if (strata::core::inclusive_host_requested()) {
+            const char* why = nullptr;
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL)
+            why = "CUDA only";
+#else
+            if (srcp != &src || !d_res || multi_gpu || !stages.empty() || peer.valid() || remote_opt ||
+                drive.d.remote_count > 0 || o.batch > 0 || o.pipeline_windows > 0 || o.spec_split ||
+                o.adapt_async || adapt_overlap() || o.pcie_mode == "dma" || o.pcie_mode == "direct" ||
+                (std::getenv("STRATA_FS_SLOTS") && std::atoi(std::getenv("STRATA_FS_SLOTS")) > 0))
+                why = "requires one serial CUDA verifier, file source, kernel PCIe, no helper/async-tier/overlap";
+#endif
+            if (!why)
+                resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
+                                                       o.resident_headroom, o.resident_budget, &rank_all, true);
+            if (!resident_ok)
+                std::fprintf(stderr, "strata: Inclusive Host FALLBACK to Exclusive: %s\n", why ? why : err.c_str());
+        }
+        if (!resident_ok)
+            resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
                                                     o.resident_headroom, o.resident_budget, &rank_all);
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         // cut = the RAM copy reached the cap (within 16 MiB: the ranked experts are taken while they fit, the last gap is under one expert's blob, about 4 MiB)
@@ -12471,7 +12497,7 @@ int main(int argc, char** argv) {
                          (double) src.resident_bytes() / 1073741824.0,
                          src.complement_pinned() ? "page-locked" : src.locked_bytes() > 0 ? "locked" : "pageable",
                          (long long) xcache.resident(),
-                         o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange them with the GPU cache (no file reads)"
+                         o.adapt_every > 0 && o.adapt_swaps > 0 ? (src.inclusive_host_active() ? "H2D-only from immutable mirror" : "exchange them with the GPU cache (no file reads)")
                                                                 : "off");
         } else if (o.resident_soft) {
             std::fprintf(stderr, "strata generate: WARNING: the resident RAM mode does not fit (%s); the experts the "
@@ -12527,6 +12553,8 @@ int main(int argc, char** argv) {
         }
 #endif
     }
+    if (strata::core::inclusive_host_requested() && !o.resident_cpu_experts)
+        std::fprintf(stderr, "strata: Inclusive Host inactive: requires --resident-experts or a resident budget\n");
     // (the arena mode has no RAM copy to exchange with: its experts are always in RAM, the tier only copies them in)
     if (o.adapt_async && !src.complement_ready() && srcp != &arena_src) adapt_async_off("the resident RAM mode is not running");
     // pp-opt: with the file tier unbuffered, the mapped view of experts.bin is only a fallback from here on - and while
@@ -15345,6 +15373,7 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> pinned_pair;
         if (!profile.empty() && !host_res.empty() && live_gpu_slots > 0 && !all_experts_resident) {
             const char* pin_env = std::getenv("STRATA_CACHE_PIN_FRAC");
+            if (!pin_env && strata::core::FetchDampenerConfig::enabled()) pin_env = "0.25";
             const int64_t pin_n = (strata::core::tiny_cache_rules_enabled(std::getenv("STRATA_TINY_CACHE")) || (pin_env != nullptr && pin_env[0] != '\0'))
                                       ? strata::core::low_vram_pin_slots(live_gpu_slots, total_expert_pairs, pin_env) : 0;   // pinning: opt-in since 0.2.21
             if (pin_n > 0) {
@@ -15359,9 +15388,10 @@ int main(int argc, char** argv) {
                 }
                 if (pinned_ct > 0) {
                     drive.d.fetch_pin = pinned_pair.data();
-                    std::fprintf(stderr, "strata serve: tiny expert cache: pinned top %lld of %lld profile experts against eviction "
+                    std::fprintf(stderr, "strata serve: profile: top %lld of %lld resident experts marked for %s "
                                          "(STRATA_CACHE_PIN_FRAC=0 turns it off)\n",
-                                 (long long) pinned_ct, (long long) live_gpu_slots);
+                                 (long long)pinned_ct, (long long)live_gpu_slots,
+                                 strata::core::FetchDampenerConfig::enabled() ? "Soft Anchor when dampener is active" : "hard eviction protection");
                 } else {
                     pinned_pair.clear();
                 }
@@ -15459,7 +15489,7 @@ int main(int argc, char** argv) {
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
                             : drive.d.plan == nullptr ? "no GPU plan"
                             : drive.d.pcie_num <= 0 ? "no PCIe share"
-                            : src.complement_ready() && src.exchange_capacity() <= 0 ? "no resident exchange buffers" : nullptr;
+                            : src.complement_ready() && !src.inclusive_host_active() && src.exchange_capacity() <= 0 ? "no resident exchange buffers" : nullptr;
             if (off != nullptr) {
                 if (strata::core::adapt_fetch_is_default())   // the default of a card with 16 GiB or less, not the user's setting
                     std::fprintf(stderr, "strata serve: STRATA_ADAPT_FETCH=2 (the default for this card) is not used in this run (%s)\n", off);
@@ -15467,7 +15497,14 @@ int main(int argc, char** argv) {
             }
             else {
                 drive.d.fetch_admit = adapt_fetch();
-                drive.d.fetch_resident = src.complement_ready();
+                drive.d.fetch_inclusive = src.inclusive_host_active();
+                drive.d.fetch_resident = src.complement_ready() && !drive.d.fetch_inclusive;
+                drive.d.fetch_dampener.configure(host_res.size());
+                drive.d.plan->fetch_tracking = drive.d.fetch_inclusive || drive.d.fetch_dampener.enabled() ||
+                    strata::core::FetchWindowDiag::enabled();
+                if (drive.d.fetch_dampener.enabled())
+                    std::fprintf(stderr, "strata: Fetch dampener ACTIVE (profile anchors=%s)\n",
+                                 drive.d.fetch_pin ? "soft" : "none: supply --expert-profile and nonzero STRATA_CACHE_PIN_FRAC");
                 drive.d.res_mut = host_res.data();
                 drive.d.in_flight.assign(host_res.size(), 0);
                 drive.d.fetch_avail.assign((size_t) g.n_layers, 0);
@@ -15479,7 +15516,8 @@ int main(int argc, char** argv) {
                                      "misses and admits those routed >= %.2f and %.2f more than a resident one%s%s\n",
                              drive.d.fetch_admit, drive.d.fetch_min, drive.d.fetch_margin,
                              drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "",
-                             drive.d.fetch_resident ? "; RAM complement ownership is exchanged after the window copy completes" : "");
+                             drive.d.fetch_resident ? "; RAM complement ownership is exchanged after the window copy completes" :
+                             drive.d.fetch_inclusive ? "; Inclusive Host H2D-only, final physical-layer visit, deferred map" : "");
             }
         }
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
@@ -15506,6 +15544,7 @@ int main(int argc, char** argv) {
         }
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
         std::vector<std::pair<int32_t, int32_t>> pending;
+        std::vector<std::pair<size_t, size_t>> pending_dampener; // (in,out), renew protection at event completion
         int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
         cudaEvent_t adapt_ev = nullptr;
@@ -15519,7 +15558,7 @@ int main(int argc, char** argv) {
         // The predicates are side-effect free, so they are read in both states: they name why it could not run.
         // A peer tier (--peer-device) joins the overlap: measured on one rig so far (RTX 5060 Ti x8 + RTX 3060, IQ3_XXS),
         // where the blocking wait took 3-8 ms of a 27-43 ms window.
-        const bool aov_want = adapt_overlap();
+        const bool aov_want = adapt_overlap() && !src.inclusive_host_active();
         const char* aov_why = multi_gpu || !stages.empty() ? "not on a layer split"
                               : remote_opt ? "not with --remote-expert-opt"
                               : o.adapt_async ? "not with --adapt-async"
@@ -15614,13 +15653,15 @@ int main(int argc, char** argv) {
                 }
             for (auto& st : stages) st->adapt_live = false;
             unpin_blobs(pin_live);
-            src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
+            src.commit_exchanges();   // no-op for Inclusive; old complement commits after its copy lands
+            for (const auto& p : pending_dampener) drive.d.fetch_dampener.admitted(p.first, p.second);
+            pending_dampener.clear();
             for (const auto& [i, slot] : pending) {
                 host_res[(size_t) i] = slot;
                 srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) i] = 0;
             }
-            if (drive.d.evict_sync || drive.d.fetch_admit > 0) {   // a failed upload leaves them to the pre-launch hook
+            if (drive.d.evict_sync || drive.d.fetch_admit > 0 || src.inclusive_host_active()) {   // publish via pre-launch hook if not uploaded
                 for (const auto& pr : pending) drive.d.res_dirty_idx.push_back(pr.first);
                 drive.d.res_dirty = true;
             }
@@ -15628,12 +15669,13 @@ int main(int argc, char** argv) {
             pending_age = 0;
             agate.active.store(false, std::memory_order_release);   // 0.1.43: the copies have landed (STRATA_ADAPT_OVERLAP)
             aflipped = false;
-            if (res_upload() == cudaSuccess) {   // the whole table: the hook has nothing left
+            if (!src.inclusive_host_active() && res_upload() == cudaSuccess) {   // Inclusive publishes by the existing stream patch
                 drive.d.res_dirty = false;
                 drive.d.res_dirty_idx.clear();
             }
         };
         auto finish_fetch_exchanges = [&](std::string& e) -> bool {
+            if (!drive.d.finish_inclusive_fetch(e)) return false;
             if (drive.d.fetch_exchanges.empty()) {
                 drive.d.fetch_exchange_active = false;
                 return true;
@@ -15665,7 +15707,7 @@ int main(int argc, char** argv) {
         const bool piped_groups = o.batch > 0 && o.batch_groups > 1 && !stages.empty();
         const bool serial_windows = !pipe && !piped_groups;
         const bool tier_lags = !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1);
-        drive.d.evict_sync = serial_windows && tier_lags && (adapt_evict_sync() || drive.d.fetch_admit > 0);
+        drive.d.evict_sync = serial_windows && tier_lags && (adapt_evict_sync() || drive.d.fetch_admit > 0 || src.inclusive_host_active());
         if (piped_groups && tier_lags && adapt_evict_sync()) {
             ver.set_always_publish(true);
             for (auto& st : stages) st->ver.set_always_publish(true);
@@ -15683,8 +15725,12 @@ int main(int argc, char** argv) {
         constexpr size_t kResPatchCap = 16384;
         std::vector<int> res_devs{-1};
         for (auto& st : stages) res_devs.push_back(st->dev);
-        int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync))
+        int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || src.inclusive_host_active()))
                                  ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
+        if (src.inclusive_host_active() && !res_pairs) {
+            std::fprintf(stderr, "Inclusive Host: required mapped residency patch buffer unavailable\n");
+            return 1;
+        }
         auto res_sync = [&](bool check, std::string& e) -> bool {
             if (drive.d.res_dirty) {
                 const int64_t n = res_patch_pairs(drive.d.res_dirty_idx, host_res, res_pairs, kResPatchCap);
@@ -15700,6 +15746,7 @@ int main(int argc, char** argv) {
                         r = cudaGetLastError();
                     }
                 } else {
+                    if (src.inclusive_host_active()) { e = "Inclusive Host: residency patch unavailable"; return false; }
                     r = res_upload();
                 }
                 if (r != cudaSuccess) {
@@ -15743,7 +15790,7 @@ int main(int argc, char** argv) {
                 if (pairs != nullptr) cudaFreeHost(pairs);
             }
         } pre_launch_off{ver, stages, drive.d, res_pairs};
-        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking)) {
+        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking || src.inclusive_host_active())) {
             ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(res_checking, e); });
             for (auto& st : stages) st->ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(false, e); });
             if (drive.d.evict_sync && adapt_evict_sync())
@@ -15778,8 +15825,10 @@ int main(int argc, char** argv) {
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
-                    else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
+                    const size_t idx = (size_t)l * (size_t)g.n_expert + (size_t)e;
+                    if (r[e] < 0) { if (drive.d.fetch_dampener.candidate(idx) && u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+                    else if (drive.d.fetch_dampener.evictable(idx) && (drive.d.fetch_dampener.enabled() || pinned_pair.empty() || !pinned_pair[idx]))
+                        vict.emplace_back(drive.d.fetch_dampener.victim(idx, u[e], !pinned_pair.empty() && pinned_pair[idx]), e);
                 }
                 if (cand.empty() || vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -15793,6 +15842,19 @@ int main(int argc, char** argv) {
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if (drive.d.fetch_dampener.enabled()) {
+                bool sync_reserved = false;
+                size_t kept = 0;
+                for (const Swap& s : swaps) {
+                    const bool back = src.complement_ready() && !src.inclusive_host_active() &&
+                        src.has_resident(s.layer, s.in) && !src.has_resident(s.layer, s.out);
+                    const uint64_t bytes = strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
+                    if (!drive.d.fetch_dampener.reserve(bytes, back, back && !sync_reserved)) continue;
+                    sync_reserved |= back;
+                    swaps[kept++] = s;
+                }
+                swaps.resize(kept);
+            }
             if (aov) {   // 0.1.43: the copies go in layer order and each layer's landing is told to the verify window
                 std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
                 agate.landed.store(-1, std::memory_order_release);
@@ -15868,6 +15930,10 @@ int main(int argc, char** argv) {
                     host_res[out] = strata::core::kNotResident;
                     srcp->prefetch(s.layer, s.out);
                     pending.emplace_back((int32_t) in, slot);
+                    if (drive.d.fetch_dampener.enabled()) {
+                        drive.d.fetch_dampener.admitted(in, out);
+                        pending_dampener.emplace_back(in, out);
+                    }
                     if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
                     continue;
                 }
@@ -15884,6 +15950,10 @@ int main(int argc, char** argv) {
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
+                if (drive.d.fetch_dampener.enabled()) {
+                    drive.d.fetch_dampener.admitted(in, out);
+                    pending_dampener.emplace_back(in, out);
+                }
                 if (aov && (si + 1 == swaps.size() || swaps[si + 1].layer != s.layer) &&
                     (agate.hland != nullptr
                          ? cudaMemcpyAsync((void*) agate.hland, agate.dvals + s.layer, 4, cudaMemcpyDeviceToHost, adapt_stream)
@@ -15898,7 +15968,7 @@ int main(int argc, char** argv) {
                 }
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
             }
-            if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
+            if ((drive.d.evict_sync || src.inclusive_host_active()) && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
                 for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
                 drive.d.res_dirty = true;
             }
@@ -23790,7 +23860,7 @@ int main(int argc, char** argv) {
                     const char* e = std::getenv("STRATA_RAM_ADAPT");
                     return e != nullptr ? std::max(0, std::atoi(e)) : 0;
                 }();
-                if (ram_adapt_n > 0 && ram_adapt2.on && !first_window && !drive.d.usage.empty() && pending.empty() &&
+                if (!src.inclusive_host_active() && ram_adapt_n > 0 && ram_adapt2.on && !first_window && !drive.d.usage.empty() && pending.empty() &&
                     (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu && !peer.valid() &&
                     !remote_opt && o.batch == 0) {
                     // 149-prefetch STRATA_RAM_ADAPT2=1: install the promotions whose reads have landed (window boundary:
@@ -23863,7 +23933,7 @@ int main(int argc, char** argv) {
                         if (src.ram_stage(x.layer, x.in, x.out)) ++staged_n;
                     }
                 } else
-                if (ram_adapt_n > 0 && !first_window && !drive.d.usage.empty() && pending.empty() &&
+                if (!src.inclusive_host_active() && ram_adapt_n > 0 && !first_window && !drive.d.usage.empty() && pending.empty() &&
                     (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu && !peer.valid() &&
                     !remote_opt && o.batch == 0) {
                     // up to kRamAdaptPerLayer pairs a layer: the layer's most routed experts outside the copy against its least
@@ -25555,9 +25625,28 @@ int main(int argc, char** argv) {
             }
         }
         if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        std::vector<uint8_t> cli_profile_anchor;
+        if (strata::core::FetchDampenerConfig::enabled() && !profile.empty() && !host_res.empty()) {
+            const char* pin_env = std::getenv("STRATA_CACHE_PIN_FRAC");
+            if (!pin_env) pin_env = "0.25";
+            const int64_t pin_n = strata::core::low_vram_pin_slots(xcache.slots(), g.n_layers * g.n_expert, pin_env);
+            cli_profile_anchor.assign(host_res.size(), 0);
+            int64_t count = 0;
+            for (const auto& pr : profile) {
+                if (count >= pin_n) break;
+                const size_t idx = (size_t)pr.first * (size_t)g.n_expert + (size_t)pr.second;
+                if (idx < host_res.size() && host_res[idx] >= 0 && !cli_profile_anchor[idx]) {
+                    cli_profile_anchor[idx] = 1;
+                    ++count;
+                }
+            }
+            if (count > 0) drive.d.fetch_pin = cli_profile_anchor.data();
+        }
         const char* fetch_off = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
                               : multi_gpu ? "a layer split" : drive.d.peer != nullptr ? "a peer tier"
-                              : drive.d.remote_count > 0 ? "helper GPUs" : nullptr;
+                              : drive.d.remote_count > 0 ? "helper GPUs"
+                              : (strata::core::FetchDampenerConfig::enabled() || src.inclusive_host_active()) &&
+                                (o.batch > 0 || o.pipeline_windows > 0 || o.adapt_async || adapt_overlap()) ? "nonserial adaptive mode" : nullptr;
         if (fetch_off == nullptr && drive.d.pcie_num == 0 && drive.d.fs == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
@@ -25569,7 +25658,7 @@ int main(int argc, char** argv) {
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
                             : drive.d.plan == nullptr ? "no GPU plan"
                             : drive.d.pcie_num <= 0 ? "no PCIe share"
-                            : src.complement_ready() && src.exchange_capacity() <= 0 ? "no resident exchange buffers" : nullptr;
+                            : src.complement_ready() && !src.inclusive_host_active() && src.exchange_capacity() <= 0 ? "no resident exchange buffers" : nullptr;
             if (off != nullptr) {
                 if (strata::core::adapt_fetch_is_default())
                     std::fprintf(stderr, "strata generate: STRATA_ADAPT_FETCH=2 (the default for this card) is not used in this run (%s)\n", off);
@@ -25577,7 +25666,14 @@ int main(int argc, char** argv) {
             }
             else {
                 drive.d.fetch_admit = adapt_fetch();
-                drive.d.fetch_resident = src.complement_ready();
+                drive.d.fetch_inclusive = src.inclusive_host_active();
+                drive.d.fetch_resident = src.complement_ready() && !drive.d.fetch_inclusive;
+                drive.d.fetch_dampener.configure(host_res.size());
+                drive.d.plan->fetch_tracking = drive.d.fetch_inclusive || drive.d.fetch_dampener.enabled() ||
+                    strata::core::FetchWindowDiag::enabled();
+                if (drive.d.fetch_dampener.enabled())
+                    std::fprintf(stderr, "strata: Fetch dampener ACTIVE (profile anchors=%s)\n",
+                                 drive.d.fetch_pin ? "soft" : "none: supply --expert-profile and nonzero STRATA_CACHE_PIN_FRAC");
                 drive.d.res_mut = host_res.data();
                 drive.d.in_flight.assign(host_res.size(), 0);
                 drive.d.fetch_avail.assign((size_t) g.n_layers, 0);
@@ -25590,7 +25686,8 @@ int main(int argc, char** argv) {
                                      "misses and admits those routed >= %.2f and %.2f more than a resident one%s%s\n",
                              drive.d.fetch_admit, drive.d.fetch_min, drive.d.fetch_margin,
                              drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "",
-                             drive.d.fetch_resident ? "; RAM complement ownership is exchanged after the window copy completes" : "");
+                             drive.d.fetch_resident ? "; RAM complement ownership is exchanged after the window copy completes" :
+                             drive.d.fetch_inclusive ? "; Inclusive Host H2D-only, final physical-layer visit, deferred map" : "");
             }
         }
         // before every window: the device's table follows the host's (the tier's evictions while its copies are in
@@ -25604,10 +25701,14 @@ int main(int argc, char** argv) {
             drive.d.dres_check = res_back.data();
         }
         drive.d.evict_sync = d_res != nullptr && !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1) &&
-                             (adapt_evict_sync() || drive.d.fetch_admit > 0);
+                             (adapt_evict_sync() || drive.d.fetch_admit > 0 || src.inclusive_host_active());
         // the changed entries by a kernel on the verifier's stream (see the serve path)
         constexpr size_t kResPatchCap = 16384;
-        int32_t* res_pairs = (drive.d.fetch_admit > 0 || drive.d.evict_sync) ? res_pairs_alloc(kResPatchCap, {-1}) : nullptr;
+        int32_t* res_pairs = (drive.d.fetch_admit > 0 || drive.d.evict_sync || src.inclusive_host_active()) ? res_pairs_alloc(kResPatchCap, {-1}) : nullptr;
+        if (src.inclusive_host_active() && !res_pairs) {
+            std::fprintf(stderr, "Inclusive Host: required mapped residency patch buffer unavailable\n");
+            return 1;
+        }
         struct PreLaunchOff {
             strata::core::Verifier& v;
             strata::core::ExpertDispatch& d;
@@ -25618,7 +25719,7 @@ int main(int argc, char** argv) {
                 if (pairs != nullptr) cudaFreeHost(pairs);
             }
         } pre_launch_off{ver, drive.d, res_pairs};
-        if (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking)
+        if (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking || src.inclusive_host_active())
             ver.set_pre_launch([&](cudaStream_t cs, std::string& e) -> bool {
                 if (drive.d.res_dirty) {
                     const int64_t n = res_patch_pairs(drive.d.res_dirty_idx, host_res, res_pairs, kResPatchCap);
@@ -25627,6 +25728,7 @@ int main(int argc, char** argv) {
                         strata::kernels::res_patch(d_res, res_pairs, (int) n, cs);
                         r = cudaGetLastError();
                     } else {
+                        if (src.inclusive_host_active()) { e = "Inclusive Host: residency patch unavailable"; return false; }
                         r = res_put(d_res);
                     }
                     if (r != cudaSuccess) {
@@ -25653,6 +25755,7 @@ int main(int argc, char** argv) {
         }
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
         std::vector<std::pair<int32_t, int32_t>> pending;
+        std::vector<std::pair<size_t, size_t>> pending_dampener; // (in,out), renew protection at event completion
         int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
         cudaEvent_t adapt_ev = nullptr;
@@ -25672,24 +25775,27 @@ int main(int argc, char** argv) {
             if (trace_pending)
                 std::fprintf(stderr, "strata: PENDING landed, %zu experts become resident\n", pending.size());
             unpin_blobs(pin_live);
-            src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
+            src.commit_exchanges();   // no-op for Inclusive; old complement commits after its copy lands
+            for (const auto& p : pending_dampener) drive.d.fetch_dampener.admitted(p.first, p.second);
+            pending_dampener.clear();
             for (const auto& [i, slot] : pending) {
                 host_res[(size_t) i] = slot;
                 srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) i] = 0;
             }
-            if (drive.d.evict_sync || drive.d.fetch_admit > 0) {   // a failed upload leaves them to the pre-launch hook
+            if (drive.d.evict_sync || drive.d.fetch_admit > 0 || src.inclusive_host_active()) {   // publish via pre-launch hook if not uploaded
                 for (const auto& pr : pending) drive.d.res_dirty_idx.push_back(pr.first);
                 drive.d.res_dirty = true;
             }
             pending.clear();
             pending_age = 0;
-            if (d_res != nullptr && res_put(d_res) == cudaSuccess) {   // the whole table: the hook has nothing left
+            if (!src.inclusive_host_active() && d_res != nullptr && res_put(d_res) == cudaSuccess) {   // Inclusive uses pre-launch patch
                 drive.d.res_dirty = false;
                 drive.d.res_dirty_idx.clear();
             }
         };
         auto finish_fetch_exchanges = [&](std::string& e) -> bool {
+            if (!drive.d.finish_inclusive_fetch(e)) return false;
             if (drive.d.fetch_exchanges.empty()) {
                 drive.d.fetch_exchange_active = false;
                 return true;
@@ -25735,8 +25841,10 @@ int main(int argc, char** argv) {
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
+                    const size_t idx = (size_t)l * (size_t)g.n_expert + (size_t)e;
+                    if (r[e] < 0) { if (drive.d.fetch_dampener.candidate(idx) && u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+                    else if (drive.d.fetch_dampener.evictable(idx))
+                        vict.emplace_back(drive.d.fetch_dampener.victim(idx, u[e], drive.d.fetch_pin && drive.d.fetch_pin[idx]), e);
                 }
                 if (cand.empty() || vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -25750,6 +25858,19 @@ int main(int argc, char** argv) {
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if (drive.d.fetch_dampener.enabled()) {
+                bool sync_reserved = false;
+                size_t kept = 0;
+                for (const Swap& s : swaps) {
+                    const bool back = src.complement_ready() && !src.inclusive_host_active() &&
+                        src.has_resident(s.layer, s.in) && !src.has_resident(s.layer, s.out);
+                    const uint64_t bytes = strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
+                    if (!drive.d.fetch_dampener.reserve(bytes, back, back && !sync_reserved)) continue;
+                    sync_reserved |= back;
+                    swaps[kept++] = s;
+                }
+                swaps.resize(kept);
+            }
             // this (non-serve) path refills CUDA0's cache only, so its copies back read CUDA0's cache too
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps,
                                       [&](int64_t) -> SwapHome { return {&xcache, adapt_stream, -1}; })) {
@@ -25791,9 +25912,13 @@ int main(int argc, char** argv) {
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
+                if (drive.d.fetch_dampener.enabled()) {
+                    drive.d.fetch_dampener.admitted(in, out);
+                    pending_dampener.emplace_back(in, out);
+                }
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
             }
-            if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
+            if ((drive.d.evict_sync || src.inclusive_host_active()) && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
                 for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
                 drive.d.res_dirty = true;
             }

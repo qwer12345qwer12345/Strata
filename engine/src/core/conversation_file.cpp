@@ -1,4 +1,5 @@
 #include "strata/core/conversation_file.hpp"
+#include "strata/platform/explicit_thread_affinity.hpp"
 
 #include <algorithm>
 #include <bit>

@@ -1,6 +1,7 @@
 // src/ngram/ple_reader.cpp - see include/strata/ngram/ple_reader.hpp.
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/explicit_thread_affinity.hpp"
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
 
 #include <algorithm>
@@ -375,7 +376,12 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->threaded = io_thread;
     if (io_thread) {
         try {
-            impl_->worker = std::thread([this] { strata::aux_cpus::pin_current_thread(); impl_->worker_loop(); });
+            impl_->worker = std::thread([this] {
+                const char* cpus = std::getenv("STRATA_PLE_CPUS");
+                if (!cpus || !*cpus) strata::aux_cpus::pin_current_thread();
+                strata::platform::explicit_thread_affinity("STRATA_PLE_CPUS", "strata-pleio");
+                impl_->worker_loop();
+            });
         } catch (const std::exception& e) {
             err = std::string("PleReader: cannot create I/O worker: ") + e.what();
             close();
