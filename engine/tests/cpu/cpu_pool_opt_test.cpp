@@ -171,7 +171,6 @@ void test_fused_swiglu_q8_1() {
         void* fused_ptrs[kQuantTokens];
         for (int t = 0; t < kQuantTokens; ++t) {
             full_ptrs[t] = full_fp32[(size_t) t].data();
-            native_quant_h(fmt, full_fp32[(size_t) t].data(), reference.data() + (size_t) t * fmt.h_bytes);
             fused_ptrs[t] = fused.data() + (size_t) t * fmt.h_bytes;
         }
         native_gu_rows(fmt, blob.data(), activations.data(), kQuantTokens, full_ptrs, 0, kQ8Rows);
