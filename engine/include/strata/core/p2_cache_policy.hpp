@@ -30,8 +30,11 @@ inline double p2_balance(double stream_ms, double cpu_ms, double extra_ms) {
 inline double p2_pcie_share(double link, double pool_cost, double ceiling, double scale) {
     const double effective = link * scale;
     const double raw = effective / (effective + pool_cost);
-    // Preserve the exact legacy rounding when calibration is neutral.
-    return std::min(ceiling, std::max(0.10, scale == 1.0 ? std::round(raw * 20.0) / 20.0 : raw));
+    const double neutral = link / (link + pool_cost);
+    // Anchor the continuous correction to the shipped 0.05-quantized neutral
+    // share. Otherwise changing 1.0 to 1.000001 can itself jump by 0.025.
+    const double anchored = std::round(neutral * 20.0) / 20.0 + (raw - neutral);
+    return std::min(ceiling, std::max(0.10, anchored));
 }
 inline void p2_decay_usage(std::span<float> usage, float decay) {
     for (float& v : usage) v *= decay;
@@ -49,18 +52,20 @@ struct P2RecoveryConfig {
     std::uint64_t minimum = 0;
     double fast = 0, slow = 0, drop = 0, resume = 0; // EMA half-lives in windows; relative fractions
     bool valid() const {
-        return minimum && fast > 0 && slow > fast && drop > 0 && drop <= 1 && resume >= 0 && resume < drop;
+        return minimum && fast > 0 && slow > fast && drop > 0 && drop <= 1 && resume > 0 && resume < drop;
     }
 };
 class P2Warmup {
     P2RecoveryConfig cfg_;
     std::uint64_t completed_ = 0, hits_ = 0, total_ = 0;
-    double fast_ = 0, slow_ = 0;
+    double fast_ = 0, slow_ = 0, fast_gain_ = 0, slow_gain_ = 0;
     bool relaxed_ = false, next_relaxed_ = false;
 public:
     void reset(P2RecoveryConfig cfg) {
         cfg_ = cfg; completed_ = hits_ = total_ = 0; fast_ = slow_ = 0;
         relaxed_ = next_relaxed_ = cfg_.valid();
+        fast_gain_ = relaxed_ ? -std::expm1(-std::log(2.0) / cfg_.fast) : 0;
+        slow_gain_ = relaxed_ ? -std::expm1(-std::log(2.0) / cfg_.slow) : 0;
     }
     bool enabled() const { return cfg_.valid(); }
     bool relaxed() const { return relaxed_; }
@@ -76,8 +81,8 @@ public:
         hits_ = total_ = 0;
         if (!completed_) fast_ = slow_ = h;
         else {
-            fast_ += -std::expm1(-std::log(2.0) / cfg_.fast) * (h - fast_);
-            slow_ += -std::expm1(-std::log(2.0) / cfg_.slow) * (h - slow_);
+            fast_ += fast_gain_ * (h - fast_);
+            slow_ += slow_gain_ * (h - slow_);
         }
         if (completed_ != std::numeric_limits<std::uint64_t>::max()) ++completed_;
         if (completed_ < cfg_.minimum || !(slow_ > 0)) { next_relaxed_ = true; return; }
