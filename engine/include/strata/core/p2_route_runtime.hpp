@@ -26,6 +26,7 @@ struct RuntimeMiss {
 struct RuntimeStats {
     uint64_t prior_rows = 0, swaps = 0, margin_blocked = 0, anchor_blocked = 0, budget_blocked = 0;
     uint64_t hits_before = 0, hits_after = 0, tokens = 0, cpu_rows = 0, dropped = 0;
+    uint64_t cpu_jobs_before = 0, cpu_jobs_submitted = 0;
     double gap_sum = 0, dropped_mass = 0, max_dropped = 0;
     void add(const PriorRow& r) {
         prior_rows += r.rows; swaps += r.swaps; margin_blocked += r.margin_blocked;
@@ -113,6 +114,17 @@ inline RuntimeConfig parse_runtime(Env env) {
 inline const RuntimeConfig& runtime_config() {
     static const RuntimeConfig c = parse_runtime([](const char* key) -> const char* { return std::getenv(key); });
     return c;
+}
+// Count jobs before pruning using the same expert grouping/MAXT rule as dispatch.
+inline uint64_t cpu_job_count(const int32_t* ids, const int32_t* kind, int64_t n, int max_t) {
+    uint64_t jobs = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        if (kind[i] != -1) continue;
+        int rows = 0;
+        for (int64_t j = 0; j < i; ++j) rows += kind[j] == -1 && ids[j] == ids[i];
+        if (rows % max_t == 0) ++jobs;
+    }
+    return jobs;
 }
 // kind=-1 is final CPU, -3 is P2 dropped (distinct from legacy -2).
 // w is the mapped row returned to the GPU; no allocation or mutation on no-op.
