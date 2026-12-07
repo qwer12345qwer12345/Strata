@@ -25,6 +25,7 @@
 #include "strata/core/inclusive_host.hpp"
 #include "strata/core/fetch_dampener.hpp"
 #include "strata/core/fetch_window_diag.hpp"
+#include "strata/core/pcie_nt_policy.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
@@ -436,6 +437,12 @@ struct GpuPlanSink {
     bool fetch_tracking = false, fetch_window_active = false, fetch_overwrite_safe = false;
     bool fetch_window_complete = false, fetch_pending_overwrite = false;
     uint64_t fetch_window_epoch = 0;
+    // Host-only, certified serial mode-2 doorbell metadata. Predictions never enter ids/weights.
+    int64_t lookahead_step = -1, lookahead_steps = 0, lookahead_next_layer = -1;
+    bool spin_lookahead = false;
+    uint64_t lookahead_resident_skips = 0;
+    void (*lookahead_submit)(void*, int64_t, int64_t, int32_t, const uint8_t*, size_t) = nullptr;
+    unsigned long long (*lookahead_take)(void*, int64_t, int32_t, size_t) = nullptr;
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
 };
 
@@ -654,6 +661,10 @@ struct ExpertDispatch {
     int pcie_num = 0;
     PcieModel pcie_model;          ///< Verifier::set_pcie_balance: the PCIe count from measured costs
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows
+    PcieNtStats pcie_nt_gpu, pcie_nt_cpu; ///< actual cold lane assignment, host dispatch only
+    uint64_t nt_hot_single_cpu = 0, nt_hot_single_pcie = 0, nt_hot_single_admitted = 0;
+    // Previous window's real lane assignments by physical execution step, not by layer + 1.
+    std::vector<std::array<int32_t, 4>> lookahead_gpu_history, lookahead_cpu_history;
     /// #588: routed (token, expert) entries the GPU computed from outside its cache in verify windows: read over PCIe
     /// (--pcie-frac, kind 1) or on another GPU (kind 2).  In neither cache_hits nor cache_refused.
     int64_t offload_entries = 0;
