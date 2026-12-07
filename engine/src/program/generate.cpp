@@ -3840,11 +3840,11 @@ int main(int argc, char** argv) {
                      p2_config.miss.mass, p2_config.miss.max_w, p2_config.miss.max_drop, protected_layers ? protected_layers : "");
     }
     auto p2_summary = [](const strata::core::p2::RuntimeStats& ps) {
-        char line[768];
+        char line[1024];
         std::snprintf(line, sizeof line,
                       "strata P2 decode: prior_rows=%llu swaps=%llu margin_blocked=%llu anchor_blocked=%llu budget_blocked=%llu "
                       "resident_before=%llu resident_after=%llu hit_before=%.6f hit_after=%.6f avg_gap=%.9g "
-                      "cpu_rows_before=%llu dropped_cpu_rows=%llu dropped_fraction=%.6f token_layers=%llu avg_drop_mass=%.9g max_drop_weight=%.9g\n",
+                      "cpu_rows_before=%llu dropped_cpu_rows=%llu dropped_fraction=%.6f token_layers=%llu avg_drop_mass=%.9g max_drop_weight=%.9g cpu_jobs_before=%llu cpu_jobs_submitted=%llu job_reduction=%.6f\n",
                       (unsigned long long)ps.prior_rows, (unsigned long long)ps.swaps, (unsigned long long)ps.margin_blocked,
                       (unsigned long long)ps.anchor_blocked, (unsigned long long)ps.budget_blocked,
                       (unsigned long long)ps.hits_before, (unsigned long long)ps.hits_after,
@@ -3853,7 +3853,9 @@ int main(int argc, char** argv) {
                       ps.swaps ? ps.gap_sum/ps.swaps : 0.0,
                       (unsigned long long)ps.cpu_rows, (unsigned long long)ps.dropped,
                       ps.cpu_rows ? double(ps.dropped)/ps.cpu_rows : 0.0,
-                      (unsigned long long)ps.tokens, ps.tokens ? ps.dropped_mass/ps.tokens : 0.0, ps.max_dropped);
+                      (unsigned long long)ps.tokens, ps.tokens ? ps.dropped_mass/ps.tokens : 0.0, ps.max_dropped,
+                       (unsigned long long)ps.cpu_jobs_before, (unsigned long long)ps.cpu_jobs_submitted,
+                       ps.cpu_jobs_before ? 1.0-double(ps.cpu_jobs_submitted)/ps.cpu_jobs_before : 0.0);
         return std::string(line);
     };
 #if defined(STRATA_USE_HIP) && defined(__linux__)
