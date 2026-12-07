@@ -10,6 +10,8 @@ struct Tq2GpuHostStats {
 Tq2GpuHostStats g_tq2_gpu_host_stats;
 std::atomic<bool> g_tq2_gpu_gu_note{false}, g_tq2_gpu_down_note{false}, g_tq2_gpu_gu_fallback_note{false}, g_tq2_gpu_down_fallback_note{false};
 
+static_assert(sizeof(block_tq2_t) == 34, "Gyro-M TQ2_T block ABI must remain 34 bytes");
+
 struct Tq2ApplyInput {
     int q[4];
     float ds;
@@ -319,12 +321,16 @@ bool tq2_gpu_common_ok() {
     return tq2_gpu_sm86() && !g_old_kernels && !g_no_sub16_gu && !split_off<144>() && g_stage_grid && (tq_sub8_on() || tq_stage_on());
 }
 bool tq2_gpu_gu_pair_ok(const NativeExpertLayout& L) {
-    return tq2_gpu_common_ok() && L.gu_type == 144 && L.n_embd == 2560 && L.n_ff == 640 &&
+    return tq2_gpu_common_ok() && L.gu_type == 144 && L.d_type == 144 &&
+           L.n_embd == 2560 && L.n_ff == 640 &&
+           L.gu_row == 20 * sizeof(block_tq2_t) && L.d_row == 5 * sizeof(block_tq2_t) &&
            L.had_block == 0 && L.tail_off == 0 && !L.gu_nib;
 }
 bool tq2_gpu_down_rows_ok(const NativeExpertLayout& L) {
-    return tq2_gpu_common_ok() && L.d_type == 144 && L.n_embd == 2560 && L.n_ff == 640 &&
-           L.had_block == 0 && L.tail_off == 0;
+    return tq2_gpu_common_ok() && L.gu_type == 144 && L.d_type == 144 &&
+           L.n_embd == 2560 && L.n_ff == 640 &&
+           L.gu_row == 20 * sizeof(block_tq2_t) && L.d_row == 5 * sizeof(block_tq2_t) &&
+           L.had_block == 0 && L.tail_off == 0 && !L.gu_nib;
 }
 template<int R, int SW>
 dim3 tq2_gpu_launch_down_rows(int64_t gy, cudaStream_t s, const unsigned long long* grp_ptr,

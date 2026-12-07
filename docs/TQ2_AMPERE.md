@@ -7,7 +7,7 @@ n_embd=2560, n_ff=640, 34 bytes per 128-weight block) on NVIDIA SM86.
 
 Select SM86 explicitly for this acceptance build:
 
-\`\`\`sh
+~~~sh
 cmake -S engine -B build-tq2-sm86 \\
   -DSTRATA_ENABLE_CUDA=ON \\
   -DCMAKE_CUDA_ARCHITECTURES=86 \\
@@ -15,7 +15,7 @@ cmake -S engine -B build-tq2-sm86 \\
 cmake --build build-tq2-sm86 --target tq2_ampere_bench -j
 ctest --test-dir build-tq2-sm86 -R tq2_ampere_parity --output-on-failure
 build-tq2-sm86/tq2_ampere_bench --scan
-\`\`\`
+~~~
 
 --check (also registered with CTest) compares the default TQ2_T grouped
 kernels with the opt-in kernels for nt=1,2,3,4,6,8. --scan adds a CUDA
@@ -53,8 +53,8 @@ The baseline review used the exact production commit 07382b234 (full SHA
 | engine/src/kernels/cuda/iq_kernels.cu:910, 993 | Fmt<144> is qk=128, ipb=8, step=4; kTqType includes 144/145/146. | New dispatch is guarded specifically to type 144 and Gyro-M 2560/640. |
 | engine/src/kernels/cuda/iq_kernels.cu:1649–1660, 1706, 1887 | kSplit<144>, Split<144>, row_dot_40_sub8 and row_dot_160_sub8 define the existing TQ trellis decode and FP32 reduction order. | New kernels reuse Split<144>::load and preserve the baseline dp4a / accumulation / shuffle order. |
 | engine/src/kernels/cuda/iq_kernels.cu:2057, 2154, 2426 | IqGridWords<144,true> is 1024 uint32 words; native_gu_multi_kernel and native_down_multi_kernel are the baseline grouped kernels. | New kernels stage the same TQ lookup table; Down also stages the same four-entry q8_1 tile. |
-| engine/src/kernels/cuda/iq_kernels.cu:4542–4570 | launch_gu<144> selects native_gu_multi_kernel<144,true,true> on the default SM86 TQ subwarp path. | STRATA_TQ2_GPU_GU_PAIR is checked before the legacy launcher, with explicit shape/SM/legacy guards and a visible fallback. |
-| engine/src/kernels/cuda/iq_kernels.cu:4623–4636 | launch_down<144> selects native_down_multi_kernel<144,true,true> when TQ subwarp/staging is enabled. | STRATA_TQ2_GPU_DOWN_ROWS selects the independent R=2/4 kernel; invalid requests or failed guards are counted and logged. |
+| engine/src/kernels/cuda/iq_kernels.cu:4542–4570 | launch_gu<144> selects `native_gu_multi_kernel<144,true,true>` on the default SM86 TQ subwarp path. | STRATA_TQ2_GPU_GU_PAIR is checked before the legacy launcher, with explicit shape/SM/legacy guards and a visible fallback. |
+| engine/src/kernels/cuda/iq_kernels.cu:4623–4636 | launch_down<144> selects `native_down_multi_kernel<144,true,true>` when TQ subwarp/staging is enabled. | STRATA_TQ2_GPU_DOWN_ROWS selects the independent R=2/4 kernel; invalid requests or failed guards are counted and logged. |
 | engine/include/strata/kernels/iq_kernels.hpp:44–69, 85–88 | NativeExpertLayout owns gu_type/d_type, n_embd/n_ff, gu_row/d_row, up_off/down_off, bytes, tail_off, had_block, gu_nib and d_signs; the grouped/scratch/quantizer signatures are unchanged. | Only additive telemetry and kernel-attribute declarations were added; NativeExpertLayout and existing function signatures were not changed. |
 | engine/third_party/ggml/ggml-common-tq.h:18–23 | block_tq2_t is uint16 scale + 32 trellis bytes; static_assert sizeof == 34. | Benchmark validates 34-byte block, 680-byte GU rows and 170-byte Down rows before launching. |
 | engine/CMakeLists.txt:829–831 | Existing native expert benchmark links strata_kernels, strata_kernels_cpu, strata_artifact and the GPU runtime. | New CUDA-only tq2_ampere_bench target follows the same link/include contract and registers tq2_ampere_parity. |
@@ -67,7 +67,7 @@ kernel template with nt; it changes only the number of four-entry iterations:
 
 | nt | Gate/Up kernel | GU subwarp / row tile | GU entry chunks | Down kernel | Down subwarp / row chunks | Down entry chunks |
 |---:|---|---|---:|---|---|---:|
-| 1 | native_gu_multi_kernel<144,true,true> | 8 lanes, 32 rows/CTA, 40 CTAs | 1 | native_down_multi_kernel<144,true,true> | 8 lanes, 4 x 32-row chunks/CTA, 20 CTAs | 1 |
+| 1 | `native_gu_multi_kernel<144,true,true>` | 8 lanes, 32 rows/CTA, 40 CTAs | 1 | `native_down_multi_kernel<144,true,true>` | 8 lanes, 4 x 32-row chunks/CTA, 20 CTAs | 1 |
 | 2 | same | same | 1 | same | same | 1 |
 | 3 | same | same | 1 | same | same | 1 |
 | 4 | same | same | 1 | same | same | 1 |
@@ -80,7 +80,7 @@ lookup table), and 6,976 bytes for Down (4,096-byte lookup table plus the
 source-level constant; the benchmark queries numRegs/localSizeBytes/
 sharedSizeBytes/maxThreadsPerBlock from the loaded CUDA functions.
 
-The historical STRATA_TQ_AMPERE_ROWS symbol is absent from both the target
+The historical `STRATA_TQ_AMPERE_ROWS` symbol is absent from both the target
 baseline iq_kernels.cu and this feature branch. It is not a live dispatch
 condition in 07382b234. This implementation therefore does not assume that
 the historical switch is active; it adds two independent, explicit TQ2_T
@@ -106,7 +106,7 @@ switches at the current launch_gu/launch_down dispatch points.
 The paired GU kernel uses 8-lane subwarps and 32 paired rows per CTA
 (20 row CTAs per group for n_ff=640), with the 4 KiB staged TQ table.
 For Down, each CTA owns one R-by-subwarp tile; there is no inherited
-STRATA_TQ_ROWCH row-loop multiplier:
+`STRATA_TQ_ROWCH` row-loop multiplier:
 
 | R | Subwarp | Rows/CTA | Row CTAs for n_embd=2560 | Static shared |
 |---:|---:|---:|---:|---:|
