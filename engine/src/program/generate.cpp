@@ -111,6 +111,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
+#include "strata/core/p2_cache_policy.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/gated_proposal.hpp"
@@ -3202,6 +3203,7 @@ static double pcie_pool_k(double r) {
 // the share by less than a step and it stops moving after the third.  STRATA_PCIE_FRAC_DEFAULT=old keeps the 0.1.41 rule.
 struct PcieAuto {
     static constexpr double kPoolFactor = 1.85;
+    bool inclusive_scale = false;
     bool on = false;
     double link_gbps = 0.0, blob_bytes = 0.0;
     double mark_ms = 0.0;
@@ -3231,7 +3233,7 @@ struct PcieAuto {
         if (++updates >= 3) on = false;
         if (!(tc > 1.0) || !(blob_bytes > 0.0) || !(link_gbps > 0.0)) return -1.0;
         const double r = blob_bytes / (tc * 1e-6) / 1e9;
-        const double f = std::min(pcie_share_max(), std::max(0.10, std::round(link_gbps / (link_gbps + pcie_pool_k(r) * r) * 20.0) / 20.0));
+        const double f = strata::core::p2_pcie_share(link_gbps, pcie_pool_k(r) * r, pcie_share_max(), inclusive_scale, inclusive_scale);
         *tc_us = tc;
         *rate = r;
         return std::fabs(f - cur) < 0.025 ? -1.0 : f;
@@ -5000,6 +5002,16 @@ int main(int argc, char** argv) {
     // prompt path (each stage's prompt path has its own buffers).
     // --pcie-frac given: that one share is every stage's (the stages' own link probes are skipped), so a split over
     // a fast and a slow link cannot set the two apart from the command line (#485)
+    // Environment decay is an explicit setting for coverage defaults, but CLI decay wins.
+    if (!o.adapt_decay_given) {
+        if (const auto decay = strata::core::p2_fraction(std::getenv("STRATA_ADAPT_DECAY"), 0.0, 1.0)) {
+            o.adapt_decay = static_cast<float>(*decay);
+            o.adapt_decay_given = true;
+        }
+    }
+    // A fixed experiment wins over CLI share, auto refinement, and request-level shares.
+    const auto p2_pcie_override = strata::core::p2_fraction(std::getenv("STRATA_PCIE_SHARE_OVERRIDE"), 0.0, 1.0);
+    if (p2_pcie_override) { o.pcie_frac = *p2_pcie_override; o.pcie_frac_auto = false; }
     if (g_deterministic) {   // --deterministic: every missed expert on the GPU, exactly as an explicit --pcie-frac 1 (so before pcie_given; a --pcie-frac you gave wins and is said)
         if (o.pcie_frac < 0.0) o.pcie_frac = 1.0;
         else if (o.pcie_frac < 1.0) std::fprintf(stderr, "strata: deterministic mode: --pcie-frac %.2f is kept, so a missed expert may still run on the CPU and the answers may not repeat exactly\n", o.pcie_frac);
@@ -12555,6 +12567,10 @@ int main(int argc, char** argv) {
     }
     if (strata::core::inclusive_host_requested() && !o.resident_cpu_experts)
         std::fprintf(stderr, "strata: Inclusive Host inactive: requires --resident-experts or a resident budget\n");
+    // Never infer zero copyback from the request flag: pinning can fall back to Exclusive.
+    const bool p2_scale = strata::core::p2_inclusive_scale_requested() && src.inclusive_host_active() &&
+                          !pcie_given && o.pcie_frac_auto && o.pcie_probe_gbps > 0.0 &&
+                          o.adapt_every > 0 && o.adapt_swaps > 0;
     // (the arena mode has no RAM copy to exchange with: its experts are always in RAM, the tier only copies them in)
     if (o.adapt_async && !src.complement_ready() && srcp != &arena_src) adapt_async_off("the resident RAM mode is not running");
     // pp-opt: with the file tier unbuffered, the mapped view of experts.bin is only a fallback from here on - and while
@@ -15319,7 +15335,7 @@ int main(int argc, char** argv) {
 #endif
             if (new_start) {
                 const double r = std::min(65.0, 4.0 * (double) pool.workers());
-                const double f0 = std::min(pcie_share_max(), std::max(0.10, std::round(o.pcie_probe_gbps / (o.pcie_probe_gbps + pcie_pool_k(r) * r) * 20.0) / 20.0));
+                const double f0 = strata::core::p2_pcie_share(o.pcie_probe_gbps, pcie_pool_k(r) * r, pcie_share_max(), p2_scale, p2_scale);
                 std::fprintf(stderr, "strata serve: PCIe share: start %.2f from %d pool workers (assumed %.0f GB/s of expert bytes) and the %.1f GB/s link (was %.2f)\n",
                              f0, pool.workers(), r, o.pcie_probe_gbps, o.pcie_frac);
                 o.pcie_frac = f0;
@@ -15405,6 +15421,7 @@ int main(int argc, char** argv) {
             double sum = 0.0;
             for (int64_t l = 0; l < g.n_layers; ++l) sum += (double) pl.blob_bytes(l);
             pcie_auto.on = true;
+            pcie_auto.inclusive_scale = p2_scale;
             pcie_auto.link_gbps = o.pcie_probe_gbps;
             pcie_auto.blob_bytes = g.n_layers > 0 ? sum / (double) g.n_layers : 0.0;
             const char* hot = std::getenv("STRATA_PCIE_HOT_PROBE");
@@ -15520,6 +15537,9 @@ int main(int argc, char** argv) {
                              drive.d.fetch_inclusive ? "; Inclusive Host H2D-only, final physical-layer visit, deferred map" : "");
             }
         }
+        std::fprintf(stderr, "strata: P2 decay=%.6g pcie_inclusive_scale=%d pcie_share_override=%.6g damp_warmup=%llu\n",
+                     (double)o.adapt_decay, (int)p2_scale, p2_pcie_override.value_or(-1.0),
+                     (unsigned long long)(drive.d.fetch_dampener.warmup_enabled() ? strata::core::FetchDampenerConfig::number("STRATA_ADAPT_DAMP_WARMUP_WINDOWS", 0) : 0));
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
         std::vector<double> heat;
@@ -19885,7 +19905,7 @@ int main(int argc, char** argv) {
                     else if (key == "penalty_freq") req_penalty_freq = fv;
                     else if (key == "penalty_present") req_penalty_present = fv;
                     else if (key == "seed") req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
-                    else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
+                    else if (key == "pcie_frac" && !p2_pcie_override) { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
                     else if (key == "spec_min_p") { req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); req_min_p_set = true; }
                     else if (key == "draft") req_draft = tok.substr(eq + 1);
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
@@ -25603,6 +25623,10 @@ int main(int argc, char** argv) {
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         drive.d.plan = ver.plan_sink();
+        if (p2_scale) {
+            const double r = std::min(65.0, 4.0 * (double)pool.workers());
+            o.pcie_frac = strata::core::p2_pcie_share(o.pcie_probe_gbps, pcie_pool_k(r) * r, pcie_share_max(), true, true);
+        }
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
