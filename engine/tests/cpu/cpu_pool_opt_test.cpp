@@ -163,7 +163,7 @@ void test_fused_swiglu_q8_1() {
     for (int p = 0; p < 10; ++p)
         require(bounds[p] < bounds[p + 1], "fused slice is non-empty");
 
-    auto compare = [&] {
+    auto compare = [&](bool parallel_slices) {
         std::array<std::array<float, kQ8Rows>, kQuantTokens> full_fp32{};
         float* full_ptrs[kQuantTokens];
         std::vector<uint8_t> reference((size_t) kQuantTokens * fmt.h_bytes);
@@ -174,24 +174,38 @@ void test_fused_swiglu_q8_1() {
             fused_ptrs[t] = fused.data() + (size_t) t * fmt.h_bytes;
         }
         native_gu_rows(fmt, blob.data(), activations.data(), kQuantTokens, full_ptrs, 0, kQ8Rows);
-        // Recompute the reference from the full FP32 Gu result.
         for (int t = 0; t < kQuantTokens; ++t)
             native_quant_h(fmt, full_fp32[(size_t) t].data(), reference.data() + (size_t) t * fmt.h_bytes);
-        for (int p = 0; p < 10; ++p) {
-            const int r0 = bounds[p] * 32;
-            const int r1 = bounds[p + 1] * 32;
-            require(native_gu_quant_rows(fmt, blob.data(), activations.data(), kQuantTokens, fused_ptrs, r0, r1,
-                                         NativeArithmetic::Default),
-                    "fused Gu/SwiGLU/Q8_1 slice");
+        if (parallel_slices) {
+            std::vector<std::thread> slices;
+            for (int p = 0; p < 10; ++p) {
+                slices.emplace_back([&, p] {
+                    const int r0 = bounds[p] * 32;
+                    const int r1 = bounds[p + 1] * 32;
+                    require(native_gu_quant_rows(fmt, blob.data(), activations.data(), kQuantTokens, fused_ptrs,
+                                                 r0, r1, NativeArithmetic::Default),
+                            "parallel fused Gu/SwiGLU/Q8_1 slice");
+                });
+            }
+            for (auto& slice : slices) slice.join();
+        } else {
+            for (int p = 0; p < 10; ++p) {
+                const int r0 = bounds[p] * 32;
+                const int r1 = bounds[p + 1] * 32;
+                require(native_gu_quant_rows(fmt, blob.data(), activations.data(), kQuantTokens, fused_ptrs,
+                                             r0, r1, NativeArithmetic::Default),
+                        "fused Gu/SwiGLU/Q8_1 slice");
+            }
         }
         require(std::memcmp(reference.data(), fused.data(), reference.size()) == 0,
                 "fused Q8_1 bytes vs full FP32 then quantize");
     };
-    compare();
+    compare(false);
+    compare(true); // disjoint slices concurrently write one expert's Q8_1 output buffer
 
     std::vector<std::thread> workers;
     for (int w = 0; w < kThreads; ++w)
-        workers.emplace_back([&] { for (int repeat = 0; repeat < 6; ++repeat) compare(); });
+        workers.emplace_back([&] { for (int repeat = 0; repeat < 6; ++repeat) compare(false); });
     for (auto& worker : workers) worker.join();
     std::puts("PASS fused-swiglu-q8_1: Q4_1 3 tokens x 640 rows, 10 block-aligned tiles, full-path vs fused memcmp; 24-thread stress");
 }
