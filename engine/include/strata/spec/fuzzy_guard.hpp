@@ -30,6 +30,7 @@ public:
         classes_.swap(tmp);
         return true;
     }
+    bool ready() const { return !classes_.empty(); }
     bool allows(int draft, int target, bool allow_cjk = true) const {
         if (draft == target || draft < 0 || target < 0 ||
             static_cast<std::size_t>(draft) >= classes_.size() ||
@@ -54,5 +55,25 @@ inline bool fuzzy_logits_accept(std::span<const float> row, int draft, int targe
         z += std::exp(static_cast<double>(x) - best);
     }
     return rank <= static_cast<std::size_t>(limits.top_k) && 1.0/z <= limits.max_top1;
+}
+// Extend an already exact-matched prefix by at most one fuzzy mismatch, then
+// accept only exact matches again. A kept row's emitted ID MUST equal the next
+// input ID which its KV/taps were computed from.
+template<class ReadRow, class Blocked>
+int fuzzy_extend_prefix(const FuzzyGuard& guard, bool allow_cjk, std::size_t vocab,
+                        std::span<const std::int32_t> window, std::span<std::int32_t> out,
+                        int a, std::vector<float>& scratch, ReadRow&& read, Blocked&& blocked) {
+    if (window.size() != out.size() || a < 0 || static_cast<std::size_t>(a) >= window.size() ||
+        static_cast<std::size_t>(a) + 1 >= window.size()) return a;
+    const auto i = static_cast<std::size_t>(a);
+    const auto draft = window[i+1], target = out[i];
+    if (!guard.allows(draft, target, allow_cjk) || blocked(draft) || blocked(target)) return a;
+    scratch.resize(vocab); // only after both token IDs pass the guard
+    if (!read(a, scratch.data()) || !fuzzy_logits_accept(scratch, draft, target)) return a;
+    out[i] = draft;
+    ++a;
+    while (static_cast<std::size_t>(a) + 1 < window.size() &&
+           window[static_cast<std::size_t>(a)+1] == out[static_cast<std::size_t>(a)]) ++a;
+    return a;
 }
 } // namespace strata::spec

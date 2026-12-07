@@ -152,6 +152,8 @@
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_vocab.hpp"
 #include "strata/spec/window_rule.hpp"
+#include "strata/spec/adapt_spec.hpp"
+#include "strata/spec/fuzzy_guard.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/spec_start.hpp"
@@ -264,6 +266,47 @@ static void df2_tap_dump(const float* dev, int64_t rows, int64_t pos0, int64_t f
         std::fwrite(h.data(), sizeof(float), h.size(), f);
         std::fclose(f);
     }
+}
+
+// Optional serial Neural verification. A missing or wrong-sized guard leaves
+// the exact path intact. The caller must supply the matching tokenizer's map.
+struct FuzzyRuntime {
+    strata::spec::FuzzyGuard guard;
+    std::vector<float> row;
+    bool allow_cjk = true;
+    void init(bool eligible, int64_t vocab) {
+        if (!eligible || !strata::spec::spec_env_flag("STRATA_FUZZY_VERIFY")) return;
+        allow_cjk = strata::spec::spec_env_flag("STRATA_FUZZY_ALLOW_CJK", true);
+        const char* path = std::getenv("STRATA_FUZZY_VOCAB_GUARD");
+        if (path == nullptr || vocab <= 0 || !guard.load(path, (size_t) vocab))
+            std::fprintf(stderr, "strata fuzzy: no matching STFUZ002 guard; exact-only\n");
+    }
+    int extend(strata::core::Verifier& ver, int T, const int32_t* window, int32_t* out, int a,
+               const std::vector<int64_t>& eos_ids) {
+        if (!guard.ready() || a >= T - 1 || ver.nonfinite_row() >= 0) return a;
+        const int32_t target = out[a], draft = window[a + 1];
+        const int n = strata::spec::fuzzy_extend_prefix(guard, allow_cjk, (size_t) ver.vocab(),
+            {window, (size_t) T}, {out, (size_t) T}, a, row,
+            [&](int t, float* dst) { return ver.copy_fuzzy_logits(t, dst); },
+            [&](int32_t id) { return std::find(eos_ids.begin(), eos_ids.end(), (int64_t) id) != eos_ids.end(); });
+        if (n != a && strata::spec::spec_env_flag("STRATA_FUZZY_TRACE"))
+            std::fprintf(stderr, "FUZZY_ACCEPT T=%d row=%d draft=%d target=%d keep=%d\n", T, a, draft, target, n + 1);
+        return n;
+    }
+};
+
+static int adapt_spec_cap(strata::core::Verifier& ver, int requested) {
+    return std::max(1, std::min({requested, ver.max_t(), (int) strata::kernels::kVerifyMaxT}));
+}
+static void adapt_spec_observe(strata::spec::AdaptSpec& ctrl, const strata::spec::ColdExpertStats& cold,
+                               int T, int accepted, int cap, double round_ms) {
+    const strata::spec::AdaptSpecSample s{T, accepted, round_ms, cold.bytes, cold.entries, cold.unique};
+    const bool learned = ctrl.observe(s, cap);
+    if (strata::spec::spec_env_flag("STRATA_ADAPT_SPEC_TRACE"))
+        std::fprintf(stderr, "ADAPT_SPEC T=%d accepted=%d ms=%.3f cold_bytes=%llu cold_entries=%llu cold_union=%llu reuse=%.6f pcie_weight_bytes=%llu learned=%d\n",
+                     T, accepted, round_ms, (unsigned long long) cold.bytes, (unsigned long long) cold.entries,
+                     (unsigned long long) cold.unique, strata::spec::AdaptSpec::reuse(s),
+                     (unsigned long long) cold.pcie_bytes, (int) learned);
 }
 
 // logprobs=K / allowed=...: one `LP` line for the token just emitted, from `ver`'s head
@@ -23603,6 +23646,15 @@ int main(int argc, char** argv) {
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
             const bool qsa_history_probe = req_df2 && ver.qsa_history_probe_on();
             if (qsa_history_probe) ver.reset_qsa_history_probe();
+            // Only ordinary serial Neural rounds; other schedulers keep their own policy.
+            const bool neural_serial = req_df2 && draft_on && !pipe && o.batch == 0 && !gated_proposal &&
+                fol == nullptr && !dc_learning && (req_sp.greedy || req_sp.temperature <= 0.0f) &&
+                hist_n == 0 && req_bias.empty() && req_allowed.empty();
+            const bool adapt_spec_on = neural_serial && strata::spec::spec_env_flag("STRATA_ADAPT_SPEC");
+            const bool adapt_spec_sync = adapt_spec_on && strata::spec::spec_env_flag("STRATA_ADAPT_SPEC_SYNC_TIMING");
+            strata::spec::AdaptSpec adapt_spec;
+            FuzzyRuntime fuzzy;
+            fuzzy.init(neural_serial && req_logprobs < 0 && req_hold_id < 0, ver.vocab());
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);
@@ -23652,6 +23704,8 @@ int main(int argc, char** argv) {
                         wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                        if (adapt_spec_on && !first_window)
+                            wr.adaptive_cap = adapt_spec.choose(adapt_spec_cap(ver, std::min(S_mtp, (int) std::min<int64_t>(S, o.max_context - p))));
                         T = strata::spec::choose_window(wr);
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
@@ -23933,7 +23987,13 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
-                if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
+                const bool neural_round = neural_serial && !first_window && !merged && !from_sfx &&
+                    chain_n == 0 && !win_forced;
+                const bool measure_adapt_spec = adapt_spec_on && neural_round;
+                if (measure_adapt_spec) { drive.d.adapt_spec_cold.reset(); drive.d.adapt_spec_collect = true; }
+                const bool verify_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                if (measure_adapt_spec) drive.d.adapt_spec_collect = false;
+                if (!verify_ok || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
@@ -23975,6 +24035,8 @@ int main(int argc, char** argv) {
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                if (neural_round && fuzzy.guard.ready())
+                    a = fuzzy.extend(ver, T, window.data(), outv.data(), a, o.eos_ids);
                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
                     for (int i = 0; i <= a; ++i) {
@@ -24140,6 +24202,13 @@ int main(int argc, char** argv) {
                 if (!drafted) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
+                }
+                if (measure_adapt_spec && !eos && produced_n < cap_now() && !stop_req.load()) {
+                    // Optional measurement only; default preserves commit/draft overlap.
+                    if (adapt_spec_sync && !ver.wait_commit(err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                    adapt_spec_observe(adapt_spec, drive.d.adapt_spec_cold, T, a,
+                                       adapt_spec_cap(ver, S_mtp),
+                                       std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 }
                 if (gated_proposal && !eos && !initial_round)
                     source_policy.observe_committed(from_sfx, from_sfx ? T : std::min<int>(S_mtp, (int) std::min<int64_t>(S, o.max_context - p)),
@@ -25998,6 +26067,14 @@ int main(int argc, char** argv) {
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
+        const bool neural_serial = spec_uses_df2 && draft_on && o.batch == 0 && o.pipeline_windows < 2 &&
+            !gated_proposal && t_cycle.empty() && o.spec_corrupt <= 0 && follow.empty() && oracle.empty() &&
+            (sp.greedy || sp.temperature <= 0.0f);
+        const bool adapt_spec_on = neural_serial && strata::spec::spec_env_flag("STRATA_ADAPT_SPEC");
+        const bool adapt_spec_sync = adapt_spec_on && strata::spec::spec_env_flag("STRATA_ADAPT_SPEC_SYNC_TIMING");
+        strata::spec::AdaptSpec adapt_spec;
+        FuzzyRuntime fuzzy;
+        fuzzy.init(neural_serial, ver.vocab());
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
             bool dfr_lookup = false;
@@ -26042,6 +26119,8 @@ int main(int argc, char** argv) {
                 wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = spec_uses_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                 wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                if (adapt_spec_on && !first_window)
+                    wr.adaptive_cap = adapt_spec.choose(adapt_spec_cap(ver, std::min(S_mtp, win_cap)));
                 T = strata::spec::choose_window(wr);
             }
             if (first_window) T = 1;
@@ -26134,7 +26213,12 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
-            if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
+            const bool neural_round = neural_serial && !first_window && !from_sfx && chain_n == 0;
+            const bool measure_adapt_spec = adapt_spec_on && neural_round;
+            if (measure_adapt_spec) { drive.d.adapt_spec_cold.reset(); drive.d.adapt_spec_collect = true; }
+            const bool verify_ok = ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err);
+            if (measure_adapt_spec) drive.d.adapt_spec_collect = false;
+            if (!verify_ok) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
                 if (T > 2 && !first_window && !gated_proposal && drive.d.fetch_exchanges.empty() &&
@@ -26178,6 +26262,8 @@ int main(int argc, char** argv) {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+            if (neural_round && fuzzy.guard.ready())
+                a = fuzzy.extend(ver, T, window.data(), outv.data(), a, o.eos_ids);
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
             if (first_window) {
                 first_window = false;
@@ -26238,7 +26324,12 @@ int main(int argc, char** argv) {
             }
             x = outv[(size_t) a];
             p += a + 1;
+            if (measure_adapt_spec && adapt_spec_sync && (int64_t) produced.size() < max_new &&
+                !ver.wait_commit(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (measure_adapt_spec && (int64_t) produced.size() < max_new)
+                adapt_spec_observe(adapt_spec, drive.d.adapt_spec_cold, T, a,
+                                   adapt_spec_cap(ver, std::min(S_mtp, win_cap)), round_ms);
             total_ms += round_ms;
             if (gated_proposal && !initial_round) source_policy.observe_committed(from_sfx, from_sfx ? T : std::min(S_mtp, room), a, sfx_match);
             if (gated_proposal && !initial_round && timed_round)   // p has advanced: the window was p - a - 1 ..

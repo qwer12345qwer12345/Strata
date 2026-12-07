@@ -4,9 +4,40 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <cstdlib>
+#include <span>
+#include <vector>
 
 namespace strata::spec {
-// Host-only prototype: window width includes the anchor, not just drafts.
+// Strict opt-in switches. No synchronization is added unless explicitly requested.
+inline bool spec_env_flag(const char* name, bool fallback = false) {
+    const char* value = std::getenv(name);
+    return value == nullptr ? fallback : value[0] == '1' && value[1] == '\0';
+}
+
+// One physical expert dispatch (layer / loop visit / token group) reads a union of
+// weights. Count actual classified entries, not estimates based on model averages.
+// kind -1 = CPU, 0 = local VRAM, 1 = PCIe, 2 = peer/remote, -2 = skipped.
+struct ColdExpertStats {
+    std::uint64_t bytes = 0, entries = 0, unique = 0, pcie_bytes = 0;
+    std::vector<std::uint8_t> seen;
+    void reset() { bytes = entries = unique = pcie_bytes = 0; }
+    void record(std::span<const std::int32_t> ids, std::span<const std::int32_t> kinds,
+                std::size_t n_expert, std::uint64_t blob_bytes) {
+        if (ids.size() != kinds.size()) return;
+        seen.assign(n_expert, 0);
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            const auto id = ids[i], kind = kinds[i];
+            if (id < 0 || static_cast<std::size_t>(id) >= n_expert || (kind != -1 && kind != 1)) continue;
+            ++entries;
+            auto& mark = seen[static_cast<std::size_t>(id)];
+            if ((mark & 1u) == 0) { ++unique; bytes += blob_bytes; mark |= 1u; }
+            if (kind == 1 && (mark & 2u) == 0) { pcie_bytes += blob_bytes; mark |= 2u; }
+        }
+    }
+};
+
+// Window width includes the anchor, not just drafts.
 struct AdaptSpecSample {
     int rows = 0;
     int accepted = 0; // accepted drafts, excluding anchor

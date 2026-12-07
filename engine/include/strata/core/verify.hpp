@@ -136,6 +136,8 @@ public:
     bool prepare(int T, bool& no_vram, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
+    /// Serial run() only; lazy read for a guard-approved Neural mismatch, before commit.
+    bool copy_fuzzy_logits(int t, float* host);
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
@@ -652,6 +654,8 @@ private:
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
     bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
+    bool fuzzy_last_bitplane_ = false;    ///< immutable metadata of the graph replayed by the last run()
+    bool fuzzy_logits_ready_ = false;     ///< lazily materialized for this replay, never carried across run()
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
@@ -683,6 +687,8 @@ private:
         cudaGraphExec_t exec_nr[2][strata::kernels::kVerifyLongT + 1] = {};
         bool launched[2][strata::kernels::kVerifyLongT + 1] = {};
         bool launched_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool bitplane[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool bitplane_nr[2][strata::kernels::kVerifyLongT + 1] = {};
     };
     std::vector<strata::kernels::LoopVisit> cyc_visits_;
     std::vector<float*> cyc_out_;
@@ -761,6 +767,8 @@ private:
     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
     cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
     bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+    bool bitplane_graph_[2][strata::kernels::kVerifyLongT + 1] = {};
+    bool bitplane_graph_nr_[2][strata::kernels::kVerifyLongT + 1] = {};
     int sel_long_ = 0;
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention

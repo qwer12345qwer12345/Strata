@@ -5898,6 +5898,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
     }
+    // The final kind table is authoritative, including peer / remote reassignment.
+    // Count per dispatch union, not CPU job splits or cache hits. PCIe bytes are
+    // the logical weight footprint requested from the host, not hardware bus traffic.
+    if (d.adapt_spec_collect)
+        d.adapt_spec_cold.record({ids, (size_t) n}, {kind, (size_t) n},
+                                 (size_t) d.n_expert, lay.blob_bytes(d.layers));
     if (d.dres_check != nullptr && any_cpu) {   // STRATA_ADAPT_CHECKRES
         bool published = false;
         for (int64_t i = 0; i < n && !published; ++i)
