@@ -38,7 +38,7 @@
 #define GU_WEIGHTS_LAST \
     GU_WEIGHT(g,24,8) GU_WEIGHT_LAST(g,9) \
     GU_WEIGHT(u,24,10) GU_WEIGHT_LAST(u,11)
-#define GU_DOT(t,k) \
+#define GU_DOT_TO(t,k,d) \
     "movq " GU_STR(t) "*8(%[act]), %%rcx" GU_N \
     "vmovdqa " GU_STR(k) "*64(%%rcx,%[qoff]), %%ymm12" GU_N \
     "vpmaddwd %%ymm8, %%ymm12, %%ymm13" GU_N \
@@ -46,22 +46,29 @@
     "vmovdqa " GU_STR(k) "*64+32(%%rcx,%[qoff]), %%ymm14" GU_N \
     "%{vex%} vpdpwssd %%ymm9, %%ymm14, %%ymm13" GU_N \
     "%{vex%} vpdpwssd %%ymm11, %%ymm14, %%ymm12" GU_N \
-    "vphaddd %%ymm12, %%ymm13, %%ymm13" GU_N
-#define GU_REDUCE \
-    "vphaddd %%ymm13, %%ymm13, %%ymm13" GU_N \
+    "vpunpckldq %%ymm12, %%ymm13, %%ymm14" GU_N \
+    "vpunpckhdq %%ymm12, %%ymm13, %%ymm13" GU_N \
+    "vpaddd %%ymm14, %%ymm13, %%ymm13" GU_N \
     "vextracti128 $1, %%ymm13, %%xmm14" GU_N \
-    "vpaddd %%xmm14, %%xmm13, %%xmm13" GU_N
+    "vpaddd %%xmm14, %%xmm13, " GU_X(d) GU_N
+#define GU_DOT(t,k) GU_DOT_TO(t,k,13)
+// The dot result is [G_even,U_even,G_odd,U_odd] in XMM13. The
+// two qword halves hold disjoint exact integer partial sums. Pair two
+// groups with unpack-low/high and vertical add, producing [G0,U0,G1,U1].
+#define GU_PAIR_SUM_TO(prev,d) \
+    "vpunpcklqdq %%xmm13, " GU_X(prev) ", %%xmm12" GU_N \
+    "vpunpckhqdq %%xmm13, " GU_X(prev) ", %%xmm13" GU_N \
+    "vpaddd %%xmm12, %%xmm13, " GU_X(d) GU_N
+#define GU_PAIR_SUM(prev) GU_PAIR_SUM_TO(prev,13)
 // For 1..4 tokens, stage exact integer pairs in YMM4..7, then one FMA
 // per token per 128-weight block. No integer staging stores.
-#define GU_STAGE0(t,s) GU_DOT(t,0) "vmovdqa %%ymm13, " GU_Y(s) GU_N
-#define GU_STAGE1(t,s) GU_DOT(t,1) \
-    "vphaddd %%ymm13, " GU_Y(s) ", " GU_Y(s) GU_N \
+#define GU_STAGE0(t,s) GU_DOT_TO(t,0,s)
+#define GU_STAGE1(t,s) GU_DOT(t,1) GU_PAIR_SUM_TO(s,s)
+#define GU_STAGE2(t,s) GU_DOT(t,2) "vinserti128 $1, %%xmm13, " GU_Y(s) ", " GU_Y(s) GU_N
+#define GU_STAGE3(t,s) GU_DOT(t,3) \
     "vextracti128 $1, " GU_Y(s) ", %%xmm14" GU_N \
-    "vpaddd %%xmm14, " GU_X(s) ", " GU_X(s) GU_N
-#define GU_STAGE2(t,s) GU_DOT(t,2) GU_REDUCE "vinserti128 $1, %%xmm13, " GU_Y(s) ", " GU_Y(s) GU_N
-#define GU_STAGE3(t,s) GU_DOT(t,3) GU_REDUCE \
-    "vpbroadcastq %%xmm13, %%ymm13" GU_N \
-    "vpblendd $192, %%ymm13, " GU_Y(s) ", " GU_Y(s) GU_N
+    GU_PAIR_SUM(14) \
+    "vinserti128 $1, %%xmm13, " GU_Y(s) ", " GU_Y(s) GU_N
 #define GU_SCALE(w) \
     "movzwl (%[g]), %%eax" GU_N \
     "movzwl (%[u]), %%edx" GU_N \
@@ -84,21 +91,16 @@
 #define GU_FMA(t,s) GU_FMA_AT(t,s,15)
 // At six tokens, two tokens share a YMM, separately for groups 0/1
 // and 2/3. Six FP accumulators and three integer staging vectors suffice.
-// First HADD reduces each matrix independently inside each 128-bit lane;
-// add the lanes before packing two tokens, then HADD with the next group.
-#define GU_CROSS \
-    "vextracti128 $1, %%ymm13, %%xmm14" GU_N \
-    "vpaddd %%xmm14, %%xmm13, %%xmm13" GU_N
-#define GU_PACK_E(t,s,k) GU_DOT(t,k) GU_CROSS \
-    "vmovdqa %%xmm13, " GU_X(s) GU_N
-#define GU_PACK_O(t,s,k) GU_DOT(t,k) GU_CROSS \
+// Each dot reduces across lanes into two partial pairs. Pair adjacent
+// groups with XMM unpack/vertical add, preserving the packed FP layout.
+#define GU_PACK_E(t,s,k) GU_DOT_TO(t,k,s)
+#define GU_PACK_O(t,s,k) GU_DOT(t,k) \
     "vinserti128 $1, %%xmm13, " GU_Y(s) ", " GU_Y(s) GU_N
-#define GU_JOIN_E(t,s,k) GU_DOT(t,k) GU_CROSS \
-    "vphaddd %%xmm13, " GU_X(s) ", %%xmm13" GU_N \
+#define GU_JOIN_E(t,s,k) GU_DOT(t,k) GU_PAIR_SUM(s) \
     "vinserti128 $0, %%xmm13, " GU_Y(s) ", " GU_Y(s) GU_N
-#define GU_JOIN_O(t,s,k) GU_DOT(t,k) GU_CROSS \
+#define GU_JOIN_O(t,s,k) GU_DOT(t,k) \
     "vextracti128 $1, " GU_Y(s) ", %%xmm14" GU_N \
-    "vphaddd %%xmm13, %%xmm14, %%xmm13" GU_N \
+    GU_PAIR_SUM(14) \
     "vinserti128 $1, %%xmm13, " GU_Y(s) ", " GU_Y(s) GU_N
 #define GU_PACK(k) \
     GU_PACK_E(0,6,k) GU_PACK_O(1,6,k) \
@@ -212,7 +214,8 @@ void gu_tile(const int16_t* table, const uint8_t* gate, const uint8_t* up,
 #undef GU_JOIN_E
 #undef GU_PACK_O
 #undef GU_PACK_E
-#undef GU_CROSS
+#undef GU_PAIR_SUM
+#undef GU_PAIR_SUM_TO
 #undef GU_ZERO
 #undef GU_T6
 #undef GU_T4
@@ -227,6 +230,7 @@ void gu_tile(const int16_t* table, const uint8_t* gate, const uint8_t* up,
 #undef GU_STAGE1
 #undef GU_STAGE0
 #undef GU_DOT
+#undef GU_DOT_TO
 #undef GU_WEIGHTS
 #undef GU_WEIGHTS0
 #undef GU_WEIGHT
@@ -234,7 +238,6 @@ void gu_tile(const int16_t* table, const uint8_t* gate, const uint8_t* up,
 #undef GU_LUT
 #undef GU_WEIGHT_LAST
 #undef GU_WEIGHTS_LAST
-#undef GU_REDUCE
 #undef GU_FROM_WIN
 #undef GU_NEXT
 #undef GU_INDEX
