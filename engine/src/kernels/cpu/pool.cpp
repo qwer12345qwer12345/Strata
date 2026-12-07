@@ -8,7 +8,6 @@
 #include "strata/kernels/cpu/kq_avx2.hpp"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cmath>
 #include <chrono>
@@ -1679,7 +1678,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         shared_tq_cache_valid_ = false;
         ready_fused_quant_ = false;
         if (shared_unpack_on_ && shared_tq_cache_ && tq_kernels_enabled()) {
-            std::array<const void*, kTqMaxTokens> unique{};
+            const void* unique[kTqMaxTokens] = {};
             int unique_count = 0;
             bool cacheable = true;
             for (int e = 0; e < nb && cacheable; ++e) {
@@ -1702,7 +1701,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                 }
             }
             if (cacheable && unique_count > 0)
-                shared_tq_cache_valid_ = tq_act_cache_build(*shared_tq_cache_, unique.data(), unique_count,
+                shared_tq_cache_valid_ = tq_act_cache_build(*shared_tq_cache_, unique, unique_count,
                                                             (int) f.n_embd);
         }
         if (dep_mode) {

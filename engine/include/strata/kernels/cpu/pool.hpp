@@ -32,7 +32,6 @@
 #include "strata/kernels/cpu/pool_plan.hpp"
 #include "strata/kernels/cpu/ready_expert_dag.hpp"
 
-#include <array>
 #include <atomic>
 #include <cstdio>
 #include <memory>
@@ -412,7 +411,7 @@ private:
     bool shared_unpack_on_ = false, shared_tq_cache_valid_ = false;
     std::unique_ptr<TqActCache> shared_tq_cache_;
     bool fused_swiglu_q8_on_ = false, guided_slice_on_ = false, ready_fused_quant_ = false;
-    std::array<int, kMaxTasks + 1> guided_gu_bounds_{}, guided_dn_bounds_{};
+    int guided_gu_bounds_[kMaxTasks + 1]{}, guided_dn_bounds_[kMaxTasks + 1]{};
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows
     // are cut into one slice per NUMA node (slice k = rows [per*k/2, per*(k+1)/2) of the gate/up or down matrix, the
     // part the resident complement places on node k in step B), and each node's threads claim and count on their own
