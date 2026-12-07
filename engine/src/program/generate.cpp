@@ -12575,6 +12575,8 @@ int main(int argc, char** argv) {
                                std::numeric_limits<double>::max()).value_or(0.0);
     const bool p2_active = src.inclusive_host_active() && !pcie_given && o.pcie_frac_auto && !pcie_balance();
     const double p2_scale = strata::core::p2_link_scale(o.pcie_probe_gbps, p2_requested_scale, p2_link_cap, p2_active);
+    if (p2_requested_scale > 1.0 && p2_scale == 1.0)
+        std::fprintf(stderr, "strata: P2 PCIe calibration neutral: requires active Inclusive automatic share and a supplied link cap above measured H2D\n");
     // The native-pack startup rule is link-proportional below 20 GB/s.
     // Preserve its original pack-specific base rather than substituting the CPU-pool rule.
     if (p2_scale > 1.0 && native_pack)
@@ -15553,6 +15555,12 @@ int main(int argc, char** argv) {
                              drive.d.fetch_resident ? "; RAM complement ownership is exchanged after the window copy completes" :
                              drive.d.fetch_inclusive ? "; Inclusive Host H2D-only, final physical-layer visit, deferred map" : "");
             }
+        }
+        if (strata::core::FetchDampenerConfig::enabled() &&
+            strata::core::FetchDampenerConfig::number("STRATA_ADAPT_DAMP_WARMUP_WINDOWS", 0) &&
+            !drive.d.fetch_dampener.warmup_enabled()) {
+            std::fprintf(stderr, "strata: requested P2 recovery unavailable on this dispatch path\n");
+            return 1;
         }
         std::fprintf(stderr, "strata: P2 decay=%.6g pcie_inclusive_scale=%.6g pcie_share_override=%.6g damp_warmup=%llu\n",
                      (double)o.adapt_decay, p2_scale, p2_pcie_override.value_or(-1.0),
@@ -25733,6 +25741,12 @@ int main(int argc, char** argv) {
                              drive.d.fetch_resident ? "; RAM complement ownership is exchanged after the window copy completes" :
                              drive.d.fetch_inclusive ? "; Inclusive Host H2D-only, final physical-layer visit, deferred map" : "");
             }
+        }
+        if (strata::core::FetchDampenerConfig::enabled() &&
+            strata::core::FetchDampenerConfig::number("STRATA_ADAPT_DAMP_WARMUP_WINDOWS", 0) &&
+            !drive.d.fetch_dampener.warmup_enabled()) {
+            std::fprintf(stderr, "strata: requested P2 recovery unavailable on this dispatch path\n");
+            return 1;
         }
         std::fprintf(stderr, "strata: P2 decay=%.6g pcie_inclusive_scale=%.6g pcie_share_override=%.6g damp_warmup=%llu\n",
                      (double)o.adapt_decay, p2_scale, p2_pcie_override.value_or(-1.0),
