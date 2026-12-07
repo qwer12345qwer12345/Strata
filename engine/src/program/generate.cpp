@@ -3823,6 +3823,41 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const auto& p2_config = strata::core::p2::runtime_config();
+    if (!p2_config.error.empty()) {
+        std::fprintf(stderr, "strata P2: %s\n", p2_config.error.c_str());
+        return 2;
+    }
+    if (p2_config.on()) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
+        std::fprintf(stderr, "strata P2: CUDA solo verify only\n"); return 2;
+#endif
+        const char* protected_layers = std::getenv("STRATA_MISS_TOPK_PROTECT_LAYERS");
+        std::fprintf(stderr, "strata P2: prior=%d protect=%d window=%d swaps=%d margin=%.9g removed_mass=%.9g "
+                             "miss=%d min_keep=%d mass=%.9g max_w=%.9g max_drop=%d protected_layers=%s\n",
+                     int(p2_config.prior_on), p2_config.prior.protect, p2_config.prior.window, p2_config.prior.swaps,
+                     p2_config.prior.margin, p2_config.prior.removed_max, int(p2_config.miss_on), p2_config.miss.min_keep,
+                     p2_config.miss.mass, p2_config.miss.max_w, p2_config.miss.max_drop, protected_layers ? protected_layers : "");
+    }
+    auto p2_summary = [](const strata::core::p2::RuntimeStats& ps) {
+        char line[1024];
+        std::snprintf(line, sizeof line,
+                      "strata P2 decode: prior_rows=%llu swaps=%llu margin_blocked=%llu anchor_blocked=%llu budget_blocked=%llu "
+                      "resident_before=%llu resident_after=%llu hit_before=%.6f hit_after=%.6f avg_gap=%.9g "
+                      "cpu_rows_before=%llu dropped_cpu_rows=%llu dropped_fraction=%.6f token_layers=%llu avg_drop_mass=%.9g max_drop_weight=%.9g cpu_jobs_before=%llu cpu_jobs_submitted=%llu job_reduction=%.6f\n",
+                      (unsigned long long)ps.prior_rows, (unsigned long long)ps.swaps, (unsigned long long)ps.margin_blocked,
+                      (unsigned long long)ps.anchor_blocked, (unsigned long long)ps.budget_blocked,
+                      (unsigned long long)ps.hits_before, (unsigned long long)ps.hits_after,
+                      ps.prior_rows ? double(ps.hits_before)/ps.prior_rows : 0.0,
+                      ps.prior_rows ? double(ps.hits_after)/ps.prior_rows : 0.0,
+                      ps.swaps ? ps.gap_sum/ps.swaps : 0.0,
+                      (unsigned long long)ps.cpu_rows, (unsigned long long)ps.dropped,
+                      ps.cpu_rows ? double(ps.dropped)/ps.cpu_rows : 0.0,
+                      (unsigned long long)ps.tokens, ps.tokens ? ps.dropped_mass/ps.tokens : 0.0, ps.max_dropped,
+                       (unsigned long long)ps.cpu_jobs_before, (unsigned long long)ps.cpu_jobs_submitted,
+                       ps.cpu_jobs_before ? 1.0-double(ps.cpu_jobs_submitted)/ps.cpu_jobs_before : 0.0);
+        return std::string(line);
+    };
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     // #4866 (PR #4867): keep the kernel's NUMA scanner off the memory the GPU reads, before any thread is made or anything allocated
     // (include/strata/platform/numa_balancing.hpp: it evicted the GPU queues for minutes per start on a two-socket host).  AMD only:
@@ -12600,6 +12635,20 @@ int main(int argc, char** argv) {
                          ev, v.why.c_str());
         return false;
     };
+    if (p2_config.on() && (!p2_config.geometry(g.n_expert, K, g.n_layers) || o.spec < 2 ||
+                           o.no_pool || multi_gpu || !stages.empty() || o.batch > 0 ||
+                           o.pipeline_windows > 0 || o.peer_device >= 0 || remote_caches)) {
+        std::fprintf(stderr, "strata P2: requires valid runtime E/K budgets and solo CUDA --spec >= 2 with CPU pool; "
+                             "no batch, layer split, pipelined windows, peer or helper GPU\n");
+        return 2;
+    }
+    // Prior reads the device residency table before the host planner. Do not
+    // allow a background tier to change that snapshot during a verify window.
+    if (p2_config.prior_on && !drive.d.usage.empty() &&
+        (o.adapt_async || o.adapt_async_self || adapt_overlap())) {
+        std::fprintf(stderr, "strata P2 prior: requires serial adaptation (--adapt-async 0, STRATA_ADAPT_OVERLAP=0)\n");
+        return 2;
+    }
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
@@ -15500,7 +15549,7 @@ int main(int argc, char** argv) {
                 drive.d.fetch_inclusive = src.inclusive_host_active();
                 drive.d.fetch_resident = src.complement_ready() && !drive.d.fetch_inclusive;
                 drive.d.fetch_dampener.configure(host_res.size());
-                drive.d.plan->fetch_tracking = drive.d.fetch_inclusive || drive.d.fetch_dampener.enabled() ||
+                drive.d.plan->fetch_tracking = drive.d.fetch_inclusive || drive.d.fetch_dampener.enabled() || p2_config.prior_on ||
                     strata::core::FetchWindowDiag::enabled();
                 if (drive.d.fetch_dampener.enabled())
                     std::fprintf(stderr, "strata: Fetch dampener ACTIVE (profile anchors=%s)\n",
@@ -15707,7 +15756,7 @@ int main(int argc, char** argv) {
         const bool piped_groups = o.batch > 0 && o.batch_groups > 1 && !stages.empty();
         const bool serial_windows = !pipe && !piped_groups;
         const bool tier_lags = !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1);
-        drive.d.evict_sync = serial_windows && tier_lags && (adapt_evict_sync() || drive.d.fetch_admit > 0 || src.inclusive_host_active());
+        drive.d.evict_sync = serial_windows && tier_lags && (adapt_evict_sync() || drive.d.fetch_admit > 0 || src.inclusive_host_active() || p2_config.prior_on);
         if (piped_groups && tier_lags && adapt_evict_sync()) {
             ver.set_always_publish(true);
             for (auto& st : stages) st->ver.set_always_publish(true);
@@ -15727,8 +15776,8 @@ int main(int argc, char** argv) {
         for (auto& st : stages) res_devs.push_back(st->dev);
         int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || src.inclusive_host_active()))
                                  ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
-        if (src.inclusive_host_active() && !res_pairs) {
-            std::fprintf(stderr, "Inclusive Host: required mapped residency patch buffer unavailable\n");
+        if ((src.inclusive_host_active() || (p2_config.prior_on && (drive.d.evict_sync || drive.d.fetch_admit > 0))) && !res_pairs) {
+            std::fprintf(stderr, "Inclusive Host/P2: required mapped residency patch buffer unavailable\n");
             return 1;
         }
         auto res_sync = [&](bool check, std::string& e) -> bool {
@@ -22798,6 +22847,7 @@ int main(int argc, char** argv) {
             const int64_t offload0 = drive.d.offload_entries;   // #588
             pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);   // the prompt's windows are not the decode's
             drive.collect_cpu_cost = !drive.cpu_cost_jobs.empty();
+            if (p2_config.on()) ver.p2_reset_stats();
             ver.begin_loop_step_timing();
             if (native_pack && n_stages == 1) pool.log_native_timing("decode-start");
             if (cancelled) finish = nf_hit ? "nonfinite" : "cancel";
@@ -24838,6 +24888,7 @@ int main(int argc, char** argv) {
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
             }
+            if (p2_config.on()) serve_log("%s", p2_summary(ver.p2_stats()).c_str());
             if (drive.d.tail_experts > 0)   // STRATA_ROUTE_TAIL_SKIP, cumulative
                 serve_log("strata serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
@@ -25669,7 +25720,7 @@ int main(int argc, char** argv) {
                 drive.d.fetch_inclusive = src.inclusive_host_active();
                 drive.d.fetch_resident = src.complement_ready() && !drive.d.fetch_inclusive;
                 drive.d.fetch_dampener.configure(host_res.size());
-                drive.d.plan->fetch_tracking = drive.d.fetch_inclusive || drive.d.fetch_dampener.enabled() ||
+                drive.d.plan->fetch_tracking = drive.d.fetch_inclusive || drive.d.fetch_dampener.enabled() || p2_config.prior_on ||
                     strata::core::FetchWindowDiag::enabled();
                 if (drive.d.fetch_dampener.enabled())
                     std::fprintf(stderr, "strata: Fetch dampener ACTIVE (profile anchors=%s)\n",
@@ -25701,12 +25752,12 @@ int main(int argc, char** argv) {
             drive.d.dres_check = res_back.data();
         }
         drive.d.evict_sync = d_res != nullptr && !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1) &&
-                             (adapt_evict_sync() || drive.d.fetch_admit > 0 || src.inclusive_host_active());
+                             (adapt_evict_sync() || drive.d.fetch_admit > 0 || src.inclusive_host_active() || p2_config.prior_on);
         // the changed entries by a kernel on the verifier's stream (see the serve path)
         constexpr size_t kResPatchCap = 16384;
         int32_t* res_pairs = (drive.d.fetch_admit > 0 || drive.d.evict_sync || src.inclusive_host_active()) ? res_pairs_alloc(kResPatchCap, {-1}) : nullptr;
-        if (src.inclusive_host_active() && !res_pairs) {
-            std::fprintf(stderr, "Inclusive Host: required mapped residency patch buffer unavailable\n");
+        if ((src.inclusive_host_active() || (p2_config.prior_on && (drive.d.evict_sync || drive.d.fetch_admit > 0))) && !res_pairs) {
+            std::fprintf(stderr, "Inclusive Host/P2: required mapped residency patch buffer unavailable\n");
             return 1;
         }
         struct PreLaunchOff {
@@ -26501,6 +26552,7 @@ int main(int argc, char** argv) {
                         1000 * pm.g0, 1000 * pm.g);
         }
         (void) pool_ms0;
+        if (p2_config.on()) std::fprintf(stderr, "%s", p2_summary(ver.p2_stats()).c_str());
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && df2.rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds, GPU %.3f), %.0f MiB of VRAM\n", "dflash2", df2.ms_draft / (double) df2.rounds,
