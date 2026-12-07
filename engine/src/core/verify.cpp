@@ -1433,10 +1433,26 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     if (const char* env = std::getenv("STRATA_LOOKAHEAD_PREFETCH"); env && std::atoi(env) != 0) {
         lookahead_stride_ = (size_t) strata::kernels::cpu::expert_layout().max_blob;
-        bool ok = lookahead_stride_ != 0 &&
-                  cudaMalloc(&lookahead_stage_, kLookaheadSlots * lookahead_stride_) == cudaSuccess;
-        for (int i = 0; ok && i < kLookaheadSlots; ++i)
-            ok = cudaEventCreateWithFlags(&lookahead_events_[i], cudaEventDisableTiming) == cudaSuccess;
+        int slots = 128;
+        if (const char* v = std::getenv("STRATA_LOOKAHEAD_SLOTS")) slots = std::clamp(std::atoi(v), 1, 256);
+        double threshold = 0.35;
+        if (const char* v = std::getenv("STRATA_LOOKAHEAD_MIN_HIT_RATE")) {
+            char* end = nullptr;
+            const double x = std::strtod(v, &end);
+            if (end != v && *end == '\0' && x >= 0.0 && x <= 1.0) threshold = x;
+        }
+        int cooldown = 64;
+        if (const char* v = std::getenv("STRATA_LOOKAHEAD_COOLDOWN_STEPS"))
+            cooldown = std::clamp(std::atoi(v), 1, 4096);
+        lookahead_gate_.configure(threshold, (unsigned) cooldown);
+        lookahead_slots_.configure((size_t) slots);
+        lookahead_events_.resize((size_t) slots, nullptr);
+        bool ok = lookahead_stride_ != 0 && lookahead_stride_ <= SIZE_MAX / (size_t) slots &&
+                  cudaMalloc(&lookahead_stage_, (size_t) slots * lookahead_stride_) == cudaSuccess;
+        for (auto& ev : lookahead_events_) {
+            if (!ok) break;
+            ok = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
+        }
         if (ok) {
             sink_.lookahead_submit = &Verifier::lookahead_submit;
             sink_.lookahead_take = &Verifier::lookahead_take;
@@ -4456,9 +4472,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const char* v = std::getenv("STRATA_CPU_SPIN_PREFETCH");
             return v && std::atoi(v) != 0;
         }();
-        // Restrict to the same serial full-window schedule that certifies physical accesses.
-        // A later doorbell proves the previous step's fetch_blobs/compute have finished.
-        const bool lookahead_serial = T == 2 && G == 1 && sink_.fetch_window_active && sink_.pcie_mode == 2 &&
+        // T is the token-window width, not the loop adapter's number of passes.
+        // No per-layer consumer event exists; claimed staging is held until the real window fence.
+        const bool lookahead_serial = lookahead_width(T, G) && sink_.fetch_window_active && sink_.pcie_mode == 2 &&
             cvis == nullptr && next_ == nullptr && lb_ == 0 && le_ == g.n_layers &&
             !batch_rec_ && !device_plan_ && !device_hits_active() && !ar_on() &&
             !peer_autonomous_ && !mk_in_graph_;
@@ -4470,7 +4486,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             sink_.lookahead_next_layer = k + 1 < steps ? run_plan[(size_t) (k + 1)].layer : -1;
             if (sink_.lookahead_submit && !lookahead_failed_) {
                 lookahead_window_used_ = true;
-                lookahead_slots_.advance(sink_.fetch_window_epoch, k, [this](int i) { return lookahead_ready(i); });
+                lookahead_gate_.tick();
+                lookahead_slots_.advance(sink_.fetch_window_epoch, k, [this](int i) { return lookahead_ready(i); },
+                                         [this] { lookahead_gate_.record(false); });
             }
         }
         sink_.want_flag = (k == 0 && do_ple) ? 0u : want;
@@ -4740,6 +4758,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     progress_at("decode");
     progress_beat();
     // Success only after the existing graph fence and all subsequent checks.
+    if (lookahead_window_used_) {
+        lookahead_slots_.finish(sink_.fetch_window_epoch, [this](int i) { return lookahead_ready(i); },
+                                [this] { lookahead_gate_.record(false); });
+        const auto& a = lookahead_gate_;
+        std::fprintf(stderr, "P2 lookahead cumulative: issued=%llu hits=%llu misses=%llu hit_rate=%.4f pauses=%llu suppressed=%llu resident_skips=%llu\n",
+                     (unsigned long long) a.issued, (unsigned long long) a.hits, (unsigned long long) a.misses,
+                     a.rate(), (unsigned long long) a.pauses, (unsigned long long) a.suppressed,
+                     (unsigned long long) sink_.lookahead_resident_skips);
+    }
     sink_.fetch_window_complete = true;
     return true;
 }
@@ -4845,6 +4872,9 @@ void Verifier::lookahead_submit(void* ctx, int64_t step, int64_t layer, int32_t 
     auto* v = static_cast<Verifier*>(ctx);
     if (v->lookahead_failed_ || !src || !bytes || bytes > v->lookahead_stride_ ||
         v->copy_used_ || v->sink_.lookahead_step < 0) return;
+    if (!v->lookahead_gate_.allow()) { ++v->lookahead_gate_.suppressed; return; }
+    // At most one outstanding H2D; never queue a backlog of speculative DMA.
+    if (v->lookahead_slots_.pending([v](int j) { return v->lookahead_ready(j); }) != 0 || v->lookahead_failed_) return;
     const int i = v->lookahead_slots_.reserve({v->sink_.fetch_window_epoch, step, layer, expert, bytes});
     if (i < 0) return;
     auto* dst = static_cast<uint8_t*>(v->lookahead_stage_) + (size_t) i * v->lookahead_stride_;
@@ -4855,13 +4885,16 @@ void Verifier::lookahead_submit(void* ctx, int64_t step, int64_t layer, int32_t 
         v->lookahead_slots_.quarantine(i);
         v->lookahead_failed_ = true;
         (void) cudaGetLastError();
+        return;
     }
+    ++v->lookahead_gate_.issued;
 }
 unsigned long long Verifier::lookahead_take(void* ctx, int64_t layer, int32_t expert, size_t bytes) {
     auto* v = static_cast<Verifier*>(ctx);
     if (v->lookahead_failed_ || v->sink_.lookahead_step < 0) return 0;
     const int i = v->lookahead_slots_.take({v->sink_.fetch_window_epoch, v->sink_.lookahead_step, layer, expert, bytes},
                                           [v](int j) { return v->lookahead_ready(j); });
+    if (i >= 0) v->lookahead_gate_.record(true);
     return i < 0 ? 0 : (unsigned long long) (static_cast<uint8_t*>(v->lookahead_stage_) +
                                                 (size_t) i * v->lookahead_stride_);
 }

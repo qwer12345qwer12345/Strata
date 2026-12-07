@@ -833,11 +833,11 @@ private:
     using FlagSet = strata::core::FlagRaise;
     FlagSet flag_sets_[2 * 160 * 2] = {};                         // host-function arguments, one per (step, group)
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
-    static constexpr int kLookaheadSlots = 4;
-    LookaheadSlots<kLookaheadSlots> lookahead_slots_;
+    LookaheadSlots lookahead_slots_;
+    LookaheadHitGate lookahead_gate_;
     void* lookahead_stage_ = nullptr;
     size_t lookahead_stride_ = 0;
-    cudaEvent_t lookahead_events_[kLookaheadSlots] = {};
+    std::vector<cudaEvent_t> lookahead_events_;
     bool lookahead_window_used_ = false, lookahead_failed_ = false;
     bool lookahead_ready(int i);
     static void lookahead_submit(void*, int64_t, int64_t, int32_t, const uint8_t*, size_t);
