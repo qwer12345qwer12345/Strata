@@ -46,6 +46,13 @@ namespace vnni {
 #define STRATA_TQ_ROW_FN
 #endif
 #include "tq_avx2_rows.inl"
+#define STRATA_PAIR_VNNI 1
+#if defined(__GNUC__) || defined(__clang__)
+#define STRATA_PAIR_FN __attribute__((target("avxvnni")))
+#else
+#define STRATA_PAIR_FN
+#endif
+#include "tq_avx2_pair.inl"
 }  // namespace vnni
 
 bool tq_vnni_on() {
@@ -56,6 +63,21 @@ bool tq_vnni_on() {
     return on;
 }
 
+// Read once, both experimental paths are independently opt-in.
+bool tq_vnni_wide_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_TQ_AVXVNNI_WIDE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+bool tq_vnni_pair_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_TQ_AVXVNNI_PAIR");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
 bool tq_vnni_narrow_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_TQ_AVXVNNI_NARROW");
@@ -201,6 +223,17 @@ void tq_rows_avx2(int kb, const int16_t* table, const uint8_t* w, size_t row_byt
     // Gyro-M's TQ2_T: signed 16-bit products, with the same non-saturating 32-bit sum and reduction order.
     if (kb == 8 && tq_vnni_on()) {
         // Fixed token counts let the compiler keep the narrow window's accumulators in registers.
+        // Paired rows have priority when explicitly requested; odd tails use fixed single rows.
+        if (tq_vnni_pair_on()) {
+            if (nt == 3) { vnni::rows_pair_t<3>(table, w, row_bytes, n, a, nt, out, r0, r1); return; }
+            if (nt == 4) { vnni::rows_pair_t<4>(table, w, row_bytes, n, a, nt, out, r0, r1); return; }
+            if (nt == 6) { vnni::rows_pair_t<6>(table, w, row_bytes, n, a, nt, out, r0, r1); return; }
+        }
+        if (tq_vnni_wide_on()) {
+            if (nt == 3) { vnni::rows_t<8, 3>(table, w, row_bytes, n, a, nt, out, r0, r1); return; }
+            if (nt == 4) { vnni::rows_t<8, 4>(table, w, row_bytes, n, a, nt, out, r0, r1); return; }
+            if (nt == 6) { vnni::rows_t<8, 6>(table, w, row_bytes, n, a, nt, out, r0, r1); return; }
+        }
         const bool narrow = tq_vnni_narrow_on();
         if (narrow && nt == 1)
             vnni::rows_t<8, 1>(table, w, row_bytes, n, a, nt, out, r0, r1);
