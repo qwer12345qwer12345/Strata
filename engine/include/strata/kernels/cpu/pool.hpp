@@ -30,6 +30,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool_plan.hpp"
+#include "strata/kernels/cpu/ready_expert_dag.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -453,7 +454,11 @@ private:
     std::unique_ptr<DepExpert[]> dep_;   // kMaxSplitMulti
     bool dep_on_ = true;                 // STRATA_POOL_DEP, read once in the constructor
     int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1;   // the current batch: experts, gate/up tasks per expert, down tasks per expert
-    void dep_task(int i, int diagnostic_worker);
+    void dep_task(int i, int diagnostic_worker, bool ready = false);
+    // Mode 10: a ready-only epoch; mode 9 remains the L3 prefetch path.
+    std::unique_ptr<ReadyExpertDag> ready_;
+    bool ready_host_ = false;
+    void ready_drain(int diagnostic_worker);
     // Diagnostic (STRATA_DIAG_POOL=1, a measuring build only): where the time of run_split_multi_native goes.
     struct alignas(64) DiagW {
         std::atomic<int64_t> busy{0}, wake{0}, tasks{0}, dependency_wait{0};
