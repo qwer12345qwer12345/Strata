@@ -965,6 +965,17 @@ strata_cuda_spill_guard()
 
 if(STRATA_BUILD_TESTS)
   enable_testing()
+  # CPU-only deterministic P2 policy regression; no CUDA runtime dependency.
+  add_executable(p2_cache_policy_test tests/core/p2_cache_policy_test.cpp)
+  target_include_directories(p2_cache_policy_test PRIVATE include)
+  target_compile_features(p2_cache_policy_test PRIVATE cxx_std_20)
+  if(MSVC)
+    target_compile_options(p2_cache_policy_test PRIVATE /W4 /WX)
+  else()
+    target_compile_options(p2_cache_policy_test PRIVATE -Wall -Wextra -Werror)
+  endif()
+  add_test(NAME p2_cache_policy_test COMMAND p2_cache_policy_test)
+
   # Model-level checks may be absent from source distributions.
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     add_subdirectory(tests)
