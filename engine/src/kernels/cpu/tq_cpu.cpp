@@ -261,6 +261,33 @@ void rows_pair_on(TqIsa isa, int kb, const uint8_t* w, size_t row_bytes, int n, 
     tq_detail::tq_rows_scalar_tqp(kb, w, row_bytes, n, a, nt, out, r0, r1);
 }
 
+void gu_rows_from_acts(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+                       const tq_detail::TqAct* const* a, int nt, float* const* ff, int r0, int r1) {
+    const int16_t* tab = tq_state_table_for(ggml_type);
+    thread_local std::vector<float> gbuf, ubuf;
+    const size_t nr = (size_t) r1;
+    if (gbuf.size() < nr * kTqMaxTokens) { gbuf.resize(nr * kTqMaxTokens); ubuf.resize(nr * kTqMaxTokens); }
+    float* gp[kTqMaxTokens];
+    float* up[kTqMaxTokens];
+    for (int t = 0; t < nt; ++t) {
+        gp[t] = gbuf.data() + (size_t) t * nr;
+        up[t] = ubuf.data() + (size_t) t * nr;
+    }
+    const int kb = tq_kbits(ggml_type);
+    const bool pair = ggml_type >= 147 && ggml_type <= 149;
+    auto rows = [&](const uint8_t* w, float* const* o) {
+        if (pair) rows_pair_on(isa, kb, w, gu_row, n, a, nt, o, r0, r1);
+        else rows_on(isa, kb, tab, w, gu_row, n, a, nt, o, r0, r1);
+    };
+    rows(blob, gp);
+    rows(blob + up_off, up);
+    for (int t = 0; t < nt; ++t)
+        for (int r = r0; r < r1; ++r) {
+            const float g = gp[t][r], u = up[t][r];
+            ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+        }
+}
+
 }  // namespace
 
 void tq_rows(TqIsa isa, int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
@@ -279,30 +306,44 @@ void tq_rows(TqIsa isa, int ggml_type, const uint8_t* w, size_t row_bytes, int n
 void tq_gu_rows(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                 const void* const* act, int nt, float* const* ff, int r0, int r1) {
     if (!tq_isa_ok(isa)) std::abort();
-    const int16_t* tab = tq_state_table_for(ggml_type);
     const ActSet& s = unpack_all(act, n, nt);
-    thread_local std::vector<float> gbuf, ubuf;
-    const size_t nr = (size_t) r1;   // row r of token t at [t * r1 + r]
-    if (gbuf.size() < nr * kTqMaxTokens) { gbuf.resize(nr * kTqMaxTokens); ubuf.resize(nr * kTqMaxTokens); }
-    float* gp[kTqMaxTokens];
-    float* up[kTqMaxTokens];
-    for (int t = 0; t < nt; ++t) {
-        gp[t] = gbuf.data() + (size_t) t * nr;
-        up[t] = ubuf.data() + (size_t) t * nr;
+    gu_rows_from_acts(isa, ggml_type, blob, gu_row, up_off, n, s.ptr, nt, ff, r0, r1);
+}
+
+bool tq_act_cache_build(TqActCache& cache, const void* const* act, int count, int n) {
+    cache.count = 0;
+    cache.n = 0;
+    if (act == nullptr || count <= 0 || count > kTqMaxTokens || n <= 0 || n > kTqMaxN) return false;
+    for (int i = 0; i < count; ++i) {
+        if (act[i] == nullptr) { cache.count = 0; return false; }
+        int found = -1;
+        for (int j = 0; j < cache.count; ++j)
+            if (cache.source[j] == act[i]) { found = j; break; }
+        if (found >= 0) continue;
+        if (cache.count == kTqMaxTokens) { cache.count = 0; return false; }
+        const int slot = cache.count++;
+        cache.source[slot] = act[i];
+        tq_detail::unpack_act(act[i], n, cache.items[slot]);
     }
-    const int kb = tq_kbits(ggml_type);
-    const bool pair = ggml_type >= 147 && ggml_type <= 149;   // Gyro-L pair trellis: its own kernels
-    auto rows = [&](const uint8_t* w, float* const* o) {
-        if (pair) rows_pair_on(isa, kb, w, gu_row, n, s.ptr, nt, o, r0, r1);
-        else rows_on(isa, kb, tab, w, gu_row, n, s.ptr, nt, o, r0, r1);
-    };
-    rows(blob, gp);
-    rows(blob + up_off, up);
-    for (int t = 0; t < nt; ++t)
-        for (int r = r0; r < r1; ++r) {
-            const float g = gp[t][r], u = up[t][r];
-            ff[t][r] = (g / (1.f + std::exp(-g))) * u;   // native_gu_rows' SwiGLU expression
-        }
+    cache.n = n;
+    return cache.count > 0;
+}
+
+bool tq_gu_rows_cached(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+                       const void* const* act, int nt, const TqActCache& cache, float* const* ff, int r0, int r1) {
+    if (!tq_isa_ok(isa) || act == nullptr || nt <= 0 || nt > kTqMaxTokens || cache.n != n ||
+        cache.count <= 0 || cache.count > kTqMaxTokens)
+        return false;
+    const tq_detail::TqAct* ptr[kTqMaxTokens];
+    for (int t = 0; t < nt; ++t) {
+        int found = -1;
+        for (int j = 0; j < cache.count; ++j)
+            if (cache.source[j] == act[t]) { found = j; break; }
+        if (found < 0) return false;
+        ptr[t] = &cache.items[found];
+    }
+    gu_rows_from_acts(isa, ggml_type, blob, gu_row, up_off, n, ptr, nt, ff, r0, r1);
+    return true;
 }
 
 }  // namespace strata::kernels::cpu

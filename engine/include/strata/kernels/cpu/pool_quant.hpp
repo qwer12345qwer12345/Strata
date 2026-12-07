@@ -27,7 +27,7 @@
 namespace strata::kernels::cpu::pq {
 
 // ggml's type ids of the formats the pool names
-constexpr int kTQ5_0 = 6, kTIq4nl = 20, kTQ8_0 = 8, kTQ8_K = 15;
+constexpr int kTQ5_0 = 6, kTIq4nl = 20, kTQ8_0 = 8, kTQ8_1 = 9, kTQ8_K = 15;
 
 #if defined(STRATA_OWN_CPU_QUANT)
 namespace sq = strata::quant;

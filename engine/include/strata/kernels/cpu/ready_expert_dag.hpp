@@ -16,30 +16,53 @@ public:
     enum class Kind { Gu, Quant, Down };
     struct Task { Kind kind; int expert; int part; };
     static constexpr int max_experts = 96, max_groups = 4;
-    // Two phases of <=4096 requested tiles, rounded up per expert, plus Quant.
+    // Two phases of <=4096 requested tiles, rounded up per expert, plus Quant when not fused.
     static constexpr int capacity = 2 * 4096 + 3 * max_experts;
     ReadyExpertDag() : nodes_(new Node[capacity]) {}
     // Called only by the host between epochs, after all participants returned.
     void reset(int experts, int gu, int down, int groups,
-               std::chrono::microseconds spin = std::chrono::milliseconds(20)) {
+               std::chrono::microseconds spin = std::chrono::milliseconds(20), bool fused_quant = false) {
+        const int quant_tasks = fused_quant ? 0 : 1;
         if (experts < 0 || experts > max_experts || gu <= 0 || down <= 0 ||
-            groups < 1 || groups > max_groups || int64_t(experts) * (int64_t(gu) + 1 + down) > capacity)
+            groups < 1 || groups > max_groups ||
+            int64_t(experts) * (int64_t(gu) + quant_tasks + down) > capacity)
             throw std::length_error("ready DAG capacity exceeded");
-        groups_ = groups; gu_ = gu; down_ = down; stride_ = gu + 1 + down;
+        groups_ = groups; gu_ = gu; down_ = down; fused_quant_ = fused_quant;
+        stride_ = gu + quant_tasks + down;
         spin_ = spin;
         for (auto& q : queues_) q.head.store(-1, std::memory_order_relaxed);
         for (int e = experts - 1; e >= 0; --e) {
             left_[e].count.store(gu, std::memory_order_relaxed);
             const int base = e * stride_;
             for (int p = 0; p < gu; ++p) nodes_[base+p].task = {Kind::Gu,e,p};
-            nodes_[base+gu].task = {Kind::Quant,e,0};
-            for (int p = 0; p < down; ++p) nodes_[base+gu+1+p].task = {Kind::Down,e,p};
+            if (!fused_quant) nodes_[base+gu].task = {Kind::Quant,e,0};
+            const int down_base = base + gu + quant_tasks;
+            for (int p = 0; p < down; ++p) nodes_[down_base+p].task = {Kind::Down,e,p};
             auto& head = queues_[e % groups_].head;
             for (int p = 0; p+1 < gu; ++p) nodes_[base+p].next = base+p+1;
             nodes_[base+gu-1].next = head.load(std::memory_order_relaxed);
             head.store(base, std::memory_order_relaxed);
         }
         remaining_.store(experts * stride_, std::memory_order_relaxed);
+    }
+
+    // Build front-large / tail-small ranges once on the host. Every part is non-empty,
+    // ranges are contiguous, and their sizes are monotonically non-increasing.
+    static bool build_guided_bounds(int rows, int parts, int* bounds) noexcept {
+        if (bounds == nullptr || rows <= 0 || parts <= 0 || rows < parts) return false;
+        bounds[0] = 0;
+        int remaining = rows;
+        int64_t remaining_weight = int64_t(parts) * (parts + 1) / 2;
+        for (int p = 0; p < parts; ++p) {
+            const int weight = parts - p;
+            const int extra = remaining - weight;
+            const int allocated = (int) ((int64_t(extra) * weight + remaining_weight - 1) / remaining_weight);
+            const int chunk = 1 + allocated;
+            bounds[p + 1] = bounds[p] + chunk;
+            remaining -= chunk;
+            remaining_weight -= weight;
+        }
+        return bounds[parts] == rows;
     }
     bool take(int home, Task& task) {
         using Clock = std::chrono::steady_clock;
@@ -69,12 +92,11 @@ public:
         bool published = false;
         // acq_rel RMW chain joins ALL GU producers, not just the last writer.
         if (task.kind == Kind::Gu && left_[task.expert].count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            push(task.expert % groups_, base+gu_, base+gu_);
+            if (fused_quant_) publish_down(base);
+            else push(task.expert % groups_, base+gu_, base+gu_);
             published = true;
         } else if (task.kind == Kind::Quant) {
-            const int first = base+gu_+1, last = first+down_-1;
-            for (int i = first; i < last; ++i) nodes_[i].next = i+1;
-            push(task.expert % groups_, first, last);
+            publish_down(base);
             published = true;
         }
         const bool done = remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1;
@@ -88,6 +110,12 @@ private:
     struct alignas(64) Queue { std::atomic<int> head{-1}; };
     struct alignas(64) Counter { std::atomic<int> count{0}; };
     static_assert(std::atomic<int>::is_always_lock_free && std::atomic<uint32_t>::is_always_lock_free);
+    void publish_down(int base) {
+        const int first = base + gu_ + (fused_quant_ ? 0 : 1);
+        const int last = first + down_ - 1;
+        for (int i = first; i < last; ++i) nodes_[i].next = i + 1;
+        push((base / stride_) % groups_, first, last);
+    }
     void push(int group, int first, int last) {
         auto& head = queues_[group].head;
         int old = head.load(std::memory_order_acquire);
@@ -116,6 +144,7 @@ private:
     alignas(64) std::atomic<int> remaining_{0};
     alignas(64) std::atomic<uint32_t> event_{0};
     int groups_ = 1, gu_ = 0, down_ = 0, stride_ = 0;
+    bool fused_quant_ = false;
     std::chrono::microseconds spin_{20000};
 };
 } // namespace strata::kernels::cpu

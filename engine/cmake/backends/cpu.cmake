@@ -565,6 +565,16 @@ if(STRATA_BUILD_TESTS)
     set_tests_properties(tqp_cpu_test tqp_cpu_test_avx2 tqp_cpu_test_fast tqp_cpu_test_avx2_fast PROPERTIES TIMEOUT 120)
   endif()
 
+  # P2 CPU pool opt-ins: shared TQ unpack, Q8_1 fused Gu slices and Mode-10 guided DAG stress.
+  add_executable(cpu_pool_opt_test tests/cpu/cpu_pool_opt_test.cpp)
+  target_compile_features(cpu_pool_opt_test PRIVATE cxx_std_20)
+  target_link_libraries(cpu_pool_opt_test PRIVATE strata_kernels_cpu)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(cpu_pool_opt_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+  endif()
+  add_test(NAME cpu_pool_opt_test COMMAND cpu_pool_opt_test)
+  set_tests_properties(cpu_pool_opt_test PROPERTIES TIMEOUT 300)
+
   add_executable(expert_parity src/kernels/cpu/expert_parity.cpp)
   target_link_libraries(expert_parity PRIVATE strata_kernels_cpu)
   # The pack is a REQUIRED input, not an optional one: this test compares against a real expert blob, and a

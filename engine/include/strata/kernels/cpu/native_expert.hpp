@@ -12,6 +12,7 @@
 #include <string>
 
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/cpu/tq_cpu.hpp"
 
 namespace strata::kernels::cpu {
 
@@ -67,13 +68,21 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);
 /// h (n_ff floats) -> the down activation (h_bytes), rotated first when the layer is Hadamard-folded.
 void native_quant_h(const NativeFmt& f, const float* h, void* dst);
+/// Quantize an aligned Q8_1 slice using the exact layer quantizer; false when the format cannot be sliced safely.
+bool native_quant_h_q8_1_slice(const NativeFmt& f, const float* h, void* dst, int r0, int r1);
 
 /// From how many tokens native_gu_rows gives this gate/up type to a multi-token kernel (#152; ggml-cpu's per-token dot
 /// below that).  1: a token's rows are the same alone and in any group.
 int native_gu_mt_min(int gu_type);
 /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]) for rows r in [r0, r1), `nt` tokens.
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
-                    int r0, int r1);
+                    int r0, int r1, const TqActCache* shared_tq_act = nullptr);
+/// Whether this format can safely fuse SwiGLU output directly into independent Q8_1 blocks.
+bool native_gu_q8_1_fusion_supported(const NativeFmt& f);
+/// Compute only [r0,r1) into L1 scratch and quantize that Q8_1 slice before returning.
+bool native_gu_quant_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, void* const* hq,
+                           int r0, int r1, NativeArithmetic arithmetic,
+                           const TqActCache* shared_tq_act = nullptr);
 /// out[t][r] = down_r . hq[t] for rows r in [r0, r1).
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
@@ -81,7 +90,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
 /// Same per-token result as the corresponding legacy nt=1 call on this build and CPU.
 /// Kernels that already satisfy this contract retain their grouped execution.
 void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
-                              float* const* ff, int r0, int r1);
+                              float* const* ff, int r0, int r1, const TqActCache* shared_tq_act = nullptr);
 void native_down_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
                                 float* const* out, int r0, int r1);
 
