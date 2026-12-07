@@ -22,6 +22,10 @@ int main() {
     env["STRATA_MISS_TOPK_MASS"]=".95"; env["STRATA_ROUTE_PRIOR"]="0.5"; assert(!parse_runtime(get).error.empty());
     env.erase("STRATA_ROUTE_PRIOR"); env["STRATA_PRIOR_PROTECT_TOP"]="1"; assert(!parse_runtime(get).error.empty());
     env["STRATA_PRIOR_PROTECT_TOP"]="2"; env["STRATA_MISS_TOPK_PROTECT_LAYERS"]="1,"; assert(!parse_runtime(get).error.empty());
+    { const int32_t ids[]={1,2,1,1,2,3}; int32_t kind[]={-1,-1,-1,-1,0,1};
+      assert(cpu_job_count(ids,kind,6,2)==3);
+      kind[2]=-3; assert(cpu_job_count(ids,kind,6,2)==2);
+      kind[1]=-3; assert(cpu_job_count(ids,kind,6,2)==1); }
     std::mt19937 rng(42);
     for (int n=0;n<4000;++n) {
         const int k=4+int(rng()%24); std::vector<float> w(k), orig;
