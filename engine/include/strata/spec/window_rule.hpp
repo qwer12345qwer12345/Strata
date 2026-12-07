@@ -25,6 +25,7 @@ struct WindowRuleIn {
     double spec_min_p = 0.0;     ///< --spec-min-p: stop at the first draft whose probability is below it (0: off)
     double draft_conf = 0.0;     ///< --draft-conf: DFlash2's window ends where the product of the probabilities falls below it (0: off)
     const float* dprob = nullptr;   ///< the drafts' probabilities, dprob[j] for draft j (the row j + 1 of the window)
+    int adaptive_cap = 0;        ///< opt-in DFlash2 cap; zero preserves the previous rule
 };
 
 /// The cost-aware MTP window applies only to the MTP chain's own candidates.
@@ -67,6 +68,8 @@ inline int choose_window(const WindowRuleIn& in) {
         double chain = 1.0;
         while (T < in.cap && (chain *= (double) in.dprob[T - 1]) >= in.draft_conf) ++T;
     }
+    if (in.df2_active && !in.first_window && in.adaptive_cap > 0)
+        T = std::min(T, std::min(in.cap, in.adaptive_cap));
     return T;
 }
 
