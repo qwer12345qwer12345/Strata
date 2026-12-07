@@ -4556,13 +4556,13 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
                 const uint64_t calls = g_tq2_gpu_host_stats.gu_pair_launches.fetch_add(1, std::memory_order_relaxed) + 1;
                 g_tq2_gpu_host_stats.gu_pair_blocks.fetch_add((uint64_t) paired.x * paired.y, std::memory_order_relaxed);
                 if (!g_tq2_gpu_gu_note.exchange(true, std::memory_order_relaxed))
-                    std::fprintf(stderr, "strata tq2-gpu: kernel=tq2_gpu_gu_pair_kernel<144,true> SM86 rows=paired grid=%u x %u shared=4096B group_n<=6 (nt>6 in-kernel fallback) launch=%llu\\n",
+                    std::fprintf(stderr, "strata tq2-gpu: kernel=tq2_gpu_gu_pair_kernel<144,true> SM86 rows=paired grid=%u x %u shared=4096B group_n<=6 (nt>6 in-kernel fallback) launch=%llu\n",
                                  paired.x, paired.y, (unsigned long long) calls);
                 return;
             }
             g_tq2_gpu_host_stats.gu_pair_fallback_launches.fetch_add(1, std::memory_order_relaxed);
             if (!g_tq2_gpu_gu_fallback_note.exchange(true, std::memory_order_relaxed))
-                std::fprintf(stderr, "strata tq2-gpu: GU_PAIR requested but not dispatched (mode=%d, sm86/shape/legacy/staging guard); using baseline launch_gu<144>\\n", requested);
+                std::fprintf(stderr, "strata tq2-gpu: GU_PAIR requested but not dispatched (mode=%d, sm86/shape/legacy/staging guard); using baseline launch_gu<144>\n", requested);
         }
 #endif
     }
@@ -4663,13 +4663,13 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
                 const uint64_t calls = g_tq2_gpu_host_stats.down_rows_launches.fetch_add(1, std::memory_order_relaxed) + 1;
                 g_tq2_gpu_host_stats.down_rows_blocks.fetch_add((uint64_t) tuned.x * tuned.y, std::memory_order_relaxed);
                 if (!g_tq2_gpu_down_note.exchange(true, std::memory_order_relaxed))
-                    std::fprintf(stderr, "strata tq2-gpu: kernel=tq2_gpu_down_rows_kernel<144,R=%d,SW=%d> SM86 rows_per_CTA=%u grid=%u x %u shared=6976B launch=%llu\\n",
+                    std::fprintf(stderr, "strata tq2-gpu: kernel=tq2_gpu_down_rows_kernel<144,R=%d,SW=%d> SM86 rows_per_CTA=%u grid=%u x %u shared=6976B launch=%llu\n",
                                  rows, subwarp, (unsigned) ((256 / subwarp) * rows), tuned.x, tuned.y, (unsigned long long) calls);
                 return;
             }
             g_tq2_gpu_host_stats.down_rows_fallback_launches.fetch_add(1, std::memory_order_relaxed);
             if (!g_tq2_gpu_down_fallback_note.exchange(true, std::memory_order_relaxed))
-                std::fprintf(stderr, "strata tq2-gpu: DOWN_ROWS requested but not dispatched (rows=%d subwarp=%d, sm86/shape/legacy/staging guard); using baseline launch_down<144>\\n", rows, subwarp);
+                std::fprintf(stderr, "strata tq2-gpu: DOWN_ROWS requested but not dispatched (rows=%d subwarp=%d, sm86/shape/legacy/staging guard); using baseline launch_down<144>\n", rows, subwarp);
         }
 #endif
     }

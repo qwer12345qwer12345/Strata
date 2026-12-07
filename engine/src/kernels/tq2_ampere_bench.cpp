@@ -183,6 +183,8 @@ bool run_gu(Case& c, int iters) {
                       eg.relative_rms <= 1e-7 && eu.relative_rms <= 1e-7;
     std::printf("GU nt=%d base=%.3fus paired=%.3fus speedup=%.3fx gate(abs=%.9g rms=%.9g) up(abs=%.9g rms=%.9g) pair_entries/run=%.2f fallback/run=%.2f ",
                 c.nt, bt, ot, ot > 0 ? bt / ot : 0.0f, eg.max_abs, eg.relative_rms, eu.max_abs, eu.relative_rms,
+                (unsigned long long) st.gu_pair_launches, (unsigned long long) st.gu_pair_blocks,
+                (unsigned long long) st.gu_pair_fallback_launches,
                 (double) st.gu_pair_entries / oe, (double) st.gu_pair_fallback_entries / oe);
     if (attrs) { print_attr("base", ba); std::printf(" "); print_attr("paired", oa); }
     std::printf(" %s\n", pass ? "PASS" : "FAIL");

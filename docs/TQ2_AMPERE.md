@@ -42,6 +42,64 @@ a diagnostic is emitted and the original launcher remains active. The kernels
 preserve the baseline TQ2_T FP32 addition tree; the test enforces max-abs
 <=1e-6 and relative-RMS <=1e-7.
 
+
+## Static interface audit against production baseline 07382b234
+
+The baseline review used the exact production commit 07382b234 (full SHA
+07382b23468c5fe9aa2c899a63bce02ac9cde65c), not the moving default branch.
+
+| File / baseline anchors | Baseline interface and verified contract | Feature-branch reconciliation |
+|---|---|---|
+| engine/src/kernels/cuda/iq_kernels.cu:910, 993 | Fmt<144> is qk=128, ipb=8, step=4; kTqType includes 144/145/146. | New dispatch is guarded specifically to type 144 and Gyro-M 2560/640. |
+| engine/src/kernels/cuda/iq_kernels.cu:1649–1660, 1706, 1887 | kSplit<144>, Split<144>, row_dot_40_sub8 and row_dot_160_sub8 define the existing TQ trellis decode and FP32 reduction order. | New kernels reuse Split<144>::load and preserve the baseline dp4a / accumulation / shuffle order. |
+| engine/src/kernels/cuda/iq_kernels.cu:2057, 2154, 2426 | IqGridWords<144,true> is 1024 uint32 words; native_gu_multi_kernel and native_down_multi_kernel are the baseline grouped kernels. | New kernels stage the same TQ lookup table; Down also stages the same four-entry q8_1 tile. |
+| engine/src/kernels/cuda/iq_kernels.cu:4542–4570 | launch_gu<144> selects native_gu_multi_kernel<144,true,true> on the default SM86 TQ subwarp path. | STRATA_TQ2_GPU_GU_PAIR is checked before the legacy launcher, with explicit shape/SM/legacy guards and a visible fallback. |
+| engine/src/kernels/cuda/iq_kernels.cu:4623–4636 | launch_down<144> selects native_down_multi_kernel<144,true,true> when TQ subwarp/staging is enabled. | STRATA_TQ2_GPU_DOWN_ROWS selects the independent R=2/4 kernel; invalid requests or failed guards are counted and logged. |
+| engine/include/strata/kernels/iq_kernels.hpp:44–69, 85–88 | NativeExpertLayout owns gu_type/d_type, n_embd/n_ff, gu_row/d_row, up_off/down_off, bytes, tail_off, had_block, gu_nib and d_signs; the grouped/scratch/quantizer signatures are unchanged. | Only additive telemetry and kernel-attribute declarations were added; NativeExpertLayout and existing function signatures were not changed. |
+| engine/third_party/ggml/ggml-common-tq.h:18–23 | block_tq2_t is uint16 scale + 32 trellis bytes; static_assert sizeof == 34. | Benchmark validates 34-byte block, 680-byte GU rows and 170-byte Down rows before launching. |
+| engine/CMakeLists.txt:829–831 | Existing native expert benchmark links strata_kernels, strata_kernels_cpu, strata_artifact and the GPU runtime. | New CUDA-only tq2_ampere_bench target follows the same link/include contract and registers tq2_ampere_parity. |
+
+### Default SM86 baseline dispatch by entry count
+
+Under the baseline default controls (old-kernel mode off, split enabled,
+TQ subwarp enabled, staged grid enabled), the dispatch does not change its
+kernel template with nt; it changes only the number of four-entry iterations:
+
+| nt | Gate/Up kernel | GU subwarp / row tile | GU entry chunks | Down kernel | Down subwarp / row chunks | Down entry chunks |
+|---:|---|---|---:|---|---|---:|
+| 1 | native_gu_multi_kernel<144,true,true> | 8 lanes, 32 rows/CTA, 40 CTAs | 1 | native_down_multi_kernel<144,true,true> | 8 lanes, 4 x 32-row chunks/CTA, 20 CTAs | 1 |
+| 2 | same | same | 1 | same | same | 1 |
+| 3 | same | same | 1 | same | same | 1 |
+| 4 | same | same | 1 | same | same | 1 |
+| 6 | same | same | 2 (4+2) | same | same | 2 (4+2) |
+| 8 | same | same | 2 (4+4) | same | same | 2 (4+4) |
+
+Baseline static shared memory is 4,096 bytes for Gate/Up (the staged TQ
+lookup table), and 6,976 bytes for Down (4,096-byte lookup table plus the
+2,880-byte four-entry q8_1 activation tile). Register counts are not a
+source-level constant; the benchmark queries numRegs/localSizeBytes/
+sharedSizeBytes/maxThreadsPerBlock from the loaded CUDA functions.
+
+The historical STRATA_TQ_AMPERE_ROWS symbol is absent from both the target
+baseline iq_kernels.cu and this feature branch. It is not a live dispatch
+condition in 07382b234. This implementation therefore does not assume that
+the historical switch is active; it adds two independent, explicit TQ2_T
+switches at the current launch_gu/launch_down dispatch points.
+
+### Static safety checks
+
+- The baseline and feature branch have the same number of explicit
+  cuda*Synchronize calls in iq_kernels.cu: one pre-existing
+  cudaStreamSynchronize; this PR adds zero.
+- The new device functions contain no host std:: APIs, host runtime calls,
+  dynamic allocation, or host-only control objects. Host environment parsing,
+  atomics, logging and cudaFuncGetAttributes remain in host functions.
+- The public NativeExpertLayout structure and existing grouped-kernel,
+  quantizer and scratch-size signatures are unchanged.
+- Cloud environment: nvcc is not installed; no CUDA compilation, ptxas
+  resource extraction, RTX 3080 execution, or Compute Sanitizer run was
+  performed. These are explicit hardware acceptance gates, not claimed tests.
+
 ## Resource interpretation
 
 The staged paired Gate/Up kernel uses the 4 KiB TQ lookup table in shared

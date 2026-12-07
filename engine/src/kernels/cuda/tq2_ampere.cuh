@@ -316,7 +316,7 @@ bool tq2_gpu_sm86() {
     return major == 8 && minor == 6;
 }
 bool tq2_gpu_common_ok() {
-    return tq2_gpu_sm86() && !g_old_kernels && !g_no_sub16_gu && g_stage_grid && (tq_sub8_on() || tq_stage_on());
+    return tq2_gpu_sm86() && !g_old_kernels && !g_no_sub16_gu && !split_off<144>() && g_stage_grid && (tq_sub8_on() || tq_stage_on());
 }
 bool tq2_gpu_gu_pair_ok(const NativeExpertLayout& L) {
     return tq2_gpu_common_ok() && L.gu_type == 144 && L.n_embd == 2560 && L.n_ff == 640 &&
