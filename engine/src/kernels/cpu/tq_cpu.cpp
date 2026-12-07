@@ -2,6 +2,7 @@
 // kernel, the activation unpacking and the run-time ISA choice.  Compiled for the baseline x86-64 (no AVX), so
 // everything here runs on any CPU; the AVX2 / AVX-512 kernels are in their own translation units.
 #include "strata/kernels/cpu/tq_cpu.hpp"
+#include "strata/kernels/cpu/tq_shared_unpack.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
 #include "tq_states.hpp"
@@ -225,15 +226,41 @@ struct ActSet {
     const tq_detail::TqAct* ptr[kTqMaxTokens];
 };
 
+// A scoped, thread-local override lets the cached path reuse the original Gu dispatcher
+// (including optional AVX-VNNI specializations) without changing its public call shape.
+thread_local const tq_detail::TqAct* const* shared_act_override = nullptr;
+thread_local int shared_act_override_n = 0;
+thread_local int shared_act_override_nt = 0;
+
 ActSet& unpack_all(const void* const* act, int n, int nt) {
     thread_local std::unique_ptr<ActSet> set;
     if (!set) set.reset(new ActSet);
+    if (shared_act_override != nullptr && shared_act_override_n == n && shared_act_override_nt == nt) {
+        for (int t = 0; t < nt; ++t) set->ptr[t] = shared_act_override[t];
+        return *set;
+    }
     for (int t = 0; t < nt; ++t) {
         tq_detail::unpack_act(act[t], n, set->act[t]);
         set->ptr[t] = &set->act[t];
     }
     return *set;
 }
+
+struct ScopedActOverride {
+    const tq_detail::TqAct* const* previous = shared_act_override;
+    int previous_n = shared_act_override_n;
+    int previous_nt = shared_act_override_nt;
+    ScopedActOverride(const tq_detail::TqAct* const* act, int n, int nt) {
+        shared_act_override = act;
+        shared_act_override_n = n;
+        shared_act_override_nt = nt;
+    }
+    ~ScopedActOverride() {
+        shared_act_override = previous;
+        shared_act_override_n = previous_n;
+        shared_act_override_nt = previous_nt;
+    }
+};
 
 void rows_on(TqIsa isa, int kb, const int16_t* tab, const uint8_t* w, size_t row_bytes, int n,
              const tq_detail::TqAct* const* a, int nt, float* const* out, int r0, int r1) {
@@ -261,33 +288,6 @@ void rows_pair_on(TqIsa isa, int kb, const uint8_t* w, size_t row_bytes, int n, 
     tq_detail::tq_rows_scalar_tqp(kb, w, row_bytes, n, a, nt, out, r0, r1);
 }
 
-void gu_rows_from_acts(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
-                       const tq_detail::TqAct* const* a, int nt, float* const* ff, int r0, int r1) {
-    const int16_t* tab = tq_state_table_for(ggml_type);
-    thread_local std::vector<float> gbuf, ubuf;
-    const size_t nr = (size_t) r1;
-    if (gbuf.size() < nr * kTqMaxTokens) { gbuf.resize(nr * kTqMaxTokens); ubuf.resize(nr * kTqMaxTokens); }
-    float* gp[kTqMaxTokens];
-    float* up[kTqMaxTokens];
-    for (int t = 0; t < nt; ++t) {
-        gp[t] = gbuf.data() + (size_t) t * nr;
-        up[t] = ubuf.data() + (size_t) t * nr;
-    }
-    const int kb = tq_kbits(ggml_type);
-    const bool pair = ggml_type >= 147 && ggml_type <= 149;
-    auto rows = [&](const uint8_t* w, float* const* o) {
-        if (pair) rows_pair_on(isa, kb, w, gu_row, n, a, nt, o, r0, r1);
-        else rows_on(isa, kb, tab, w, gu_row, n, a, nt, o, r0, r1);
-    };
-    rows(blob, gp);
-    rows(blob + up_off, up);
-    for (int t = 0; t < nt; ++t)
-        for (int r = r0; r < r1; ++r) {
-            const float g = gp[t][r], u = up[t][r];
-            ff[t][r] = (g / (1.f + std::exp(-g))) * u;
-        }
-}
-
 }  // namespace
 
 void tq_rows(TqIsa isa, int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
@@ -306,8 +306,30 @@ void tq_rows(TqIsa isa, int ggml_type, const uint8_t* w, size_t row_bytes, int n
 void tq_gu_rows(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                 const void* const* act, int nt, float* const* ff, int r0, int r1) {
     if (!tq_isa_ok(isa)) std::abort();
+    const int16_t* tab = tq_state_table_for(ggml_type);
     const ActSet& s = unpack_all(act, n, nt);
-    gu_rows_from_acts(isa, ggml_type, blob, gu_row, up_off, n, s.ptr, nt, ff, r0, r1);
+    thread_local std::vector<float> gbuf, ubuf;
+    const size_t nr = (size_t) r1;
+    if (gbuf.size() < nr * kTqMaxTokens) { gbuf.resize(nr * kTqMaxTokens); ubuf.resize(nr * kTqMaxTokens); }
+    float* gp[kTqMaxTokens];
+    float* up[kTqMaxTokens];
+    for (int t = 0; t < nt; ++t) {
+        gp[t] = gbuf.data() + (size_t) t * nr;
+        up[t] = ubuf.data() + (size_t) t * nr;
+    }
+    const int kb = tq_kbits(ggml_type);
+    const bool pair = ggml_type >= 147 && ggml_type <= 149;
+    auto rows = [&](const uint8_t* w, float* const* o) {
+        if (pair) rows_pair_on(isa, kb, w, gu_row, n, s.ptr, nt, o, r0, r1);
+        else rows_on(isa, kb, tab, w, gu_row, n, s.ptr, nt, o, r0, r1);
+    };
+    rows(blob, gp);
+    rows(blob + up_off, up);
+    for (int t = 0; t < nt; ++t)
+        for (int r = r0; r < r1; ++r) {
+            const float g = gp[t][r], u = up[t][r];
+            ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+        }
 }
 
 bool tq_act_cache_build(TqActCache& cache, const void* const* act, int count, int n) {
@@ -342,7 +364,9 @@ bool tq_gu_rows_cached(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_
         if (found < 0) return false;
         ptr[t] = &cache.items[found];
     }
-    gu_rows_from_acts(isa, ggml_type, blob, gu_row, up_off, n, ptr, nt, ff, r0, r1);
+    ScopedActOverride override(ptr, n, nt);
+    // Keep the original dispatcher in the call chain so independent TQ ISA/Gu fusions remain available.
+    tq_gu_rows(isa, ggml_type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
     return true;
 }
 

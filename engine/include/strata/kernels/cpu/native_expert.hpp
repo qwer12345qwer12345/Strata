@@ -12,7 +12,7 @@
 #include <string>
 
 #include "strata/core/geometry.hpp"
-#include "strata/kernels/cpu/tq_cpu.hpp"
+#include "strata/kernels/cpu/tq_shared_unpack.hpp"
 
 namespace strata::kernels::cpu {
 

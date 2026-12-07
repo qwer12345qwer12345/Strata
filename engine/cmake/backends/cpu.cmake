@@ -1,4 +1,5 @@
 # cmake/backends/cpu.cmake - the CPU side of the root project: strata_kernels_cpu, its native (ggml-cpu) expert rows and the CPU-only tests.
+set(_STRATA_CPU_BACKEND_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}")
 #
 # Every block below is a macro: it runs in the scope of the caller (CMakeLists.txt calls it where the block used to be), so variables, targets and
 # their order are those of the single-file CMakeLists.txt it was cut from (cleanup 5.4; the build graph is identical).
@@ -498,6 +499,9 @@ endmacro()
 # the CPU-only test programs (pool, affinity, placement, ISA guard, SDE runs)
 macro(strata_cpu_tests)
 if(STRATA_BUILD_TESTS)
+  if(STRATA_NATIVE_EXPERTS)
+    include("${_STRATA_CPU_BACKEND_CMAKE_DIR}/cpu_pool_opt_test.cmake")
+  endif()
   if(WIN32)
     add_executable(pool_affinity_test src/kernels/cpu/pool_affinity_test.cpp)
     target_link_libraries(pool_affinity_test PRIVATE strata_kernels_cpu)
@@ -565,17 +569,7 @@ if(STRATA_BUILD_TESTS)
     set_tests_properties(tqp_cpu_test tqp_cpu_test_avx2 tqp_cpu_test_fast tqp_cpu_test_avx2_fast PROPERTIES TIMEOUT 120)
   endif()
 
-  if(STRATA_NATIVE_EXPERTS)
-    # P2 CPU pool opt-ins: shared TQ unpack, Q8_1 fused Gu slices and Mode-10 guided DAG stress.
-    add_executable(cpu_pool_opt_test tests/cpu/cpu_pool_opt_test.cpp)
-    target_compile_features(cpu_pool_opt_test PRIVATE cxx_std_20)
-    target_link_libraries(cpu_pool_opt_test PRIVATE strata_kernels_cpu)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-      target_compile_options(cpu_pool_opt_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
-    endif()
-    add_test(NAME cpu_pool_opt_test COMMAND cpu_pool_opt_test)
-    set_tests_properties(cpu_pool_opt_test PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
-  endif()
+
 
   add_executable(expert_parity src/kernels/cpu/expert_parity.cpp)
   target_link_libraries(expert_parity PRIVATE strata_kernels_cpu)
