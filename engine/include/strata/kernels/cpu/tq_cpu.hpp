@@ -88,6 +88,14 @@ struct TqAct {
     alignas(64) float d[kTqMaxN / 32];
 };
 void unpack_act(const void* q8_0, int n, TqAct& a);
+// Explicit AVX-VNNI Down comparison modes. WIDE is WIDE=1,NARROW=0,PAIR=0;
+// PAIR is the old PAIR=1,WIDE=1 mode. PAIR_V2 falls back to WIDE for
+// unsupported widths and odd tails. False means no output was written.
+// Caller must have checked tq_isa_ok(TqIsa::avx2).
+enum class TqDownKernel { wide, pair, pair_v2 };
+bool tq_rows_avx2_down(TqDownKernel mode, const int16_t* tab, const uint8_t* w,
+                       size_t row_bytes, int n, const TqAct* const* a, int nt,
+                       float* const* out, int r0, int r1);
 // the per-ISA row kernels (dot products only; `out[t][r]` for rows [r0, r1))
 void tq_rows_scalar(int kb, const int16_t* tab, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
                     float* const* out, int r0, int r1);
