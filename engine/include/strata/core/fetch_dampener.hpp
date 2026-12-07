@@ -21,8 +21,8 @@ struct FetchDampenerConfig {
     P2RecoveryConfig recovery;
     std::uint64_t steady_slots = 0, background_bytes = 0;
     // Only the actual Inclusive path can redirect already scheduled H2D into a slot.
-    void configure_recovery(bool inclusive, std::uint64_t resident_slots) {
-        if (!on || !warmup_windows) return;
+    bool configure_recovery(bool inclusive, std::uint64_t resident_slots) {
+        if (!on || !warmup_windows) return true;
         const auto positive = [](const char* name) { return p2_fraction(std::getenv(name), 0, std::numeric_limits<double>::max()); };
         const auto fast = positive("STRATA_ADAPT_DAMP_FAST_WINDOWS");
         const auto slow = positive("STRATA_ADAPT_DAMP_SLOW_WINDOWS");
@@ -39,8 +39,10 @@ struct FetchDampenerConfig {
         }
         if (!recovery.valid() || !steady_slots) {
             recovery = {};
-            std::fprintf(stderr, "strata: P2 recovery disabled: requires active Inclusive Host, valid fast/slow/drop/resume, steady turnover and PCIe slack (positive slack requires measured H2D rate); legacy dampener retained\n");
+            std::fprintf(stderr, "strata: P2 recovery disabled: requires active Inclusive Host, valid fast/slow/drop/resume, steady turnover and PCIe slack (positive slack requires measured H2D rate); refusing requested recovery configuration\n");
+            return false;
         }
+        return true;
     }
     static bool enabled() {
         const char* v = std::getenv("STRATA_ADAPT_DAMPENER");
@@ -117,17 +119,18 @@ public:
         if (!enabled()) return true;
         if (!epoch_ || i >= entries_.size()) return false;
         const auto& e = entries_[i];
-        return (relaxed() ? e.seen == epoch_ : e.hits >= cfg_.hits && epoch_ - e.seen <= cfg_.history)
+        if (relaxed()) return e.seen == epoch_; // recovery releases policy cooldown, not slot safety
+        return e.hits >= cfg_.hits && epoch_ - e.seen <= cfg_.history
             && (!e.evicted || epoch_ - e.evicted > cfg_.cooldown);
     }
     bool evictable(std::size_t i) const {
         if (!enabled()) return true;
         if (!epoch_ || i >= entries_.size()) return false;
         const auto& e = entries_[i];
-        return !e.promoted || epoch_ - e.promoted > cfg_.protection;
+        return relaxed() || !e.promoted || epoch_ - e.promoted > cfg_.protection;
     }
     float victim(std::size_t i, float usage, bool profile_anchor) const {
-        if (!enabled() || i >= entries_.size()) return usage;
+        if (!enabled() || relaxed() || i >= entries_.size()) return usage;
         const auto& e = entries_[i];
         const float heat = e.seen && epoch_ - e.seen <= cfg_.history
             ? std::min(1.0f, static_cast<float>(e.hits) / static_cast<float>(cfg_.hits)) : 0.0f;
