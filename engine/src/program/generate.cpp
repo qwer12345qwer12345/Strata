@@ -25714,6 +25714,9 @@ int main(int argc, char** argv) {
                              drive.d.fetch_inclusive ? "; Inclusive Host H2D-only, final physical-layer visit, deferred map" : "");
             }
         }
+        std::fprintf(stderr, "strata: P2 decay=%.6g pcie_inclusive_scale=%d pcie_share_override=%.6g damp_warmup=%llu\n",
+                     (double)o.adapt_decay, (int)p2_scale, p2_pcie_override.value_or(-1.0),
+                     (unsigned long long)(drive.d.fetch_dampener.warmup_enabled() ? strata::core::FetchDampenerConfig::number("STRATA_ADAPT_DAMP_WARMUP_WINDOWS", 0) : 0));
         // before every window: the device's table follows the host's (the tier's evictions while its copies are in
         // flight, STRATA_ADAPT_FETCH's admissions - see the serve path); the hook's captures live in this block, so it
         // is taken off the verifier when the block ends
