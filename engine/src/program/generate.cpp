@@ -15430,7 +15430,7 @@ int main(int argc, char** argv) {
             double sum = 0.0;
             for (int64_t l = 0; l < g.n_layers; ++l) sum += (double) pl.blob_bytes(l);
             pcie_auto.on = true;
-            pcie_auto.inclusive_scale = p2_active ? p2_requested_scale : 1.0;
+            pcie_auto.inclusive_scale = p2_scale > 1.0 ? p2_requested_scale : 1.0;
             pcie_auto.inclusive_link_cap = p2_link_cap;
             pcie_auto.link_gbps = o.pcie_probe_gbps;
             pcie_auto.blob_bytes = g.n_layers > 0 ? sum / (double) g.n_layers : 0.0;
@@ -15527,7 +15527,8 @@ int main(int argc, char** argv) {
                 drive.d.fetch_inclusive = src.inclusive_host_active();
                 drive.d.fetch_resident = src.complement_ready() && !drive.d.fetch_inclusive;
                 auto damp_cfg = strata::core::FetchDampenerConfig::from_env();
-                damp_cfg.configure_recovery(drive.d.fetch_inclusive, static_cast<std::uint64_t>(xcache.slots()), o.pcie_probe_gbps);
+                damp_cfg.configure_recovery(drive.d.fetch_inclusive, static_cast<std::uint64_t>(
+                    std::count_if(host_res.begin(), host_res.end(), [](int32_t slot) { return slot >= 0; })));
                 drive.d.fetch_dampener.configure(host_res.size(), damp_cfg);
                 if (drive.d.fetch_dampener.warmup_enabled())
                     std::fprintf(stderr, "strata: P2 recovery fast_half_life=%.6g slow_half_life=%.6g relative_drop=%.6g relative_resume=%.6g steady_slots=%llu extra_h2d_bytes=%llu\n",
@@ -25705,7 +25706,8 @@ int main(int argc, char** argv) {
                 drive.d.fetch_inclusive = src.inclusive_host_active();
                 drive.d.fetch_resident = src.complement_ready() && !drive.d.fetch_inclusive;
                 auto damp_cfg = strata::core::FetchDampenerConfig::from_env();
-                damp_cfg.configure_recovery(drive.d.fetch_inclusive, static_cast<std::uint64_t>(xcache.slots()), o.pcie_probe_gbps);
+                damp_cfg.configure_recovery(drive.d.fetch_inclusive, static_cast<std::uint64_t>(
+                    std::count_if(host_res.begin(), host_res.end(), [](int32_t slot) { return slot >= 0; })));
                 drive.d.fetch_dampener.configure(host_res.size(), damp_cfg);
                 if (drive.d.fetch_dampener.warmup_enabled())
                     std::fprintf(stderr, "strata: P2 recovery fast_half_life=%.6g slow_half_life=%.6g relative_drop=%.6g relative_resume=%.6g steady_slots=%llu extra_h2d_bytes=%llu\n",
