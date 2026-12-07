@@ -15540,7 +15540,7 @@ int main(int argc, char** argv) {
                 drive.d.fetch_inclusive = src.inclusive_host_active();
                 drive.d.fetch_resident = src.complement_ready() && !drive.d.fetch_inclusive;
                 drive.d.fetch_dampener.configure(host_res.size());
-                drive.d.plan->fetch_tracking = drive.d.fetch_inclusive || drive.d.fetch_dampener.enabled() ||
+                drive.d.plan->fetch_tracking = drive.d.fetch_inclusive || drive.d.fetch_dampener.enabled() || p2_config.prior_on ||
                     strata::core::FetchWindowDiag::enabled();
                 if (drive.d.fetch_dampener.enabled())
                     std::fprintf(stderr, "strata: Fetch dampener ACTIVE (profile anchors=%s)\n",
@@ -15747,7 +15747,7 @@ int main(int argc, char** argv) {
         const bool piped_groups = o.batch > 0 && o.batch_groups > 1 && !stages.empty();
         const bool serial_windows = !pipe && !piped_groups;
         const bool tier_lags = !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1);
-        drive.d.evict_sync = serial_windows && tier_lags && (adapt_evict_sync() || drive.d.fetch_admit > 0 || src.inclusive_host_active());
+        drive.d.evict_sync = serial_windows && tier_lags && (adapt_evict_sync() || drive.d.fetch_admit > 0 || src.inclusive_host_active() || p2_config.prior_on);
         if (piped_groups && tier_lags && adapt_evict_sync()) {
             ver.set_always_publish(true);
             for (auto& st : stages) st->ver.set_always_publish(true);
@@ -15767,8 +15767,8 @@ int main(int argc, char** argv) {
         for (auto& st : stages) res_devs.push_back(st->dev);
         int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || src.inclusive_host_active()))
                                  ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
-        if (src.inclusive_host_active() && !res_pairs) {
-            std::fprintf(stderr, "Inclusive Host: required mapped residency patch buffer unavailable\n");
+        if ((src.inclusive_host_active() || (p2_config.prior_on && (drive.d.evict_sync || drive.d.fetch_admit > 0))) && !res_pairs) {
+            std::fprintf(stderr, "Inclusive Host/P2: required mapped residency patch buffer unavailable\n");
             return 1;
         }
         auto res_sync = [&](bool check, std::string& e) -> bool {
@@ -25711,7 +25711,7 @@ int main(int argc, char** argv) {
                 drive.d.fetch_inclusive = src.inclusive_host_active();
                 drive.d.fetch_resident = src.complement_ready() && !drive.d.fetch_inclusive;
                 drive.d.fetch_dampener.configure(host_res.size());
-                drive.d.plan->fetch_tracking = drive.d.fetch_inclusive || drive.d.fetch_dampener.enabled() ||
+                drive.d.plan->fetch_tracking = drive.d.fetch_inclusive || drive.d.fetch_dampener.enabled() || p2_config.prior_on ||
                     strata::core::FetchWindowDiag::enabled();
                 if (drive.d.fetch_dampener.enabled())
                     std::fprintf(stderr, "strata: Fetch dampener ACTIVE (profile anchors=%s)\n",
@@ -25743,12 +25743,12 @@ int main(int argc, char** argv) {
             drive.d.dres_check = res_back.data();
         }
         drive.d.evict_sync = d_res != nullptr && !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1) &&
-                             (adapt_evict_sync() || drive.d.fetch_admit > 0 || src.inclusive_host_active());
+                             (adapt_evict_sync() || drive.d.fetch_admit > 0 || src.inclusive_host_active() || p2_config.prior_on);
         // the changed entries by a kernel on the verifier's stream (see the serve path)
         constexpr size_t kResPatchCap = 16384;
         int32_t* res_pairs = (drive.d.fetch_admit > 0 || drive.d.evict_sync || src.inclusive_host_active()) ? res_pairs_alloc(kResPatchCap, {-1}) : nullptr;
-        if (src.inclusive_host_active() && !res_pairs) {
-            std::fprintf(stderr, "Inclusive Host: required mapped residency patch buffer unavailable\n");
+        if ((src.inclusive_host_active() || (p2_config.prior_on && (drive.d.evict_sync || drive.d.fetch_admit > 0))) && !res_pairs) {
+            std::fprintf(stderr, "Inclusive Host/P2: required mapped residency patch buffer unavailable\n");
             return 1;
         }
         struct PreLaunchOff {
