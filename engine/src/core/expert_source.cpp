@@ -1725,6 +1725,7 @@ void FileExpertSource::close() {
     complement_pin_limit_ = 0;
     complement_lock_off_ = 0;
     complement_ready_ = false;
+    inclusive_host_ = false;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
     if (!maps_.empty()) {
@@ -3962,6 +3963,7 @@ const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) cons
 }
 
 uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
+    if (inclusive_host_) return 0; // immutable mirror stays resident until close
 #if defined(_WIN32)
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_FILE_RELEASE");
@@ -4016,7 +4018,7 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
 bool FileExpertSource::pin_cache_complement(
     const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
-    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
+    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank, bool inclusive) {
     err.clear();
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
@@ -4051,8 +4053,27 @@ bool FileExpertSource::pin_cache_complement(
     }
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
-    if (!detail::make_cache_complement_plan(n_layers_, n_expert_, layer_blob_bytes_, primary_gpu_pairs,
+    if (inclusive && (!pin || !additional_gpu_pairs.empty() || !stage_lend_regions_.empty())) {
+        err = "Inclusive Host requires a single fully mapped, pinned expert source";
+        return false;
+    }
+    const std::vector<std::pair<int32_t, int32_t>> no_omissions;
+    if (!detail::make_cache_complement_plan(n_layers_, n_expert_, layer_blob_bytes_,
+                                            inclusive ? no_omissions : primary_gpu_pairs,
                                             additional_gpu_pairs, offsets, bytes, err)) return false;
+    const int64_t inclusive_lent = inclusive && lend_from_slot >= 0 && lend_from_slot < n_slots
+        ? n_slots - lend_from_slot : 0;
+    if (inclusive) {
+        if (!inclusive_host_complete(offsets, layer_blob_bytes_, (size_t)n_expert_, bytes) ||
+            (budget_bytes > 0 && budget_bytes != kResidentWhatFits && bytes > budget_bytes)) {
+            err = "Inclusive Host full mirror exceeds the resident budget or has incomplete offsets";
+            return false;
+        }
+        // The existing available RAM / commit / headroom check below still applies.
+        // Do not rank/trim a mirror, or rebuild its plan as a complement for prompt loans.
+        budget_bytes = 0;
+        lend_from_slot = -1;
+    }
 #if defined(_WIN32)
     // #467: the GPU cache's pre-fill touched its experts through the mapping (~19 GiB on a 24 GB card), and Windows
     // counts those file pages in this process's working set, not as available: a 32 GB PC read 0.44 GiB here
@@ -4641,6 +4662,11 @@ bool FileExpertSource::pin_cache_complement(
         host = (const uint8_t*) arena;
     }
 
+    if (inclusive && (!host || !device || !(pinned_ok || partial_pin >= bytes))) {
+        err = "Inclusive Host requires every mirror byte to be GPU-mapped and pinned";
+        release();
+        return false;
+    }
     // Copied layer by layer on a few threads: the page faults of the mapped file are the cost, and they overlap.
 #if !defined(_WIN32)
     const long page_size = sysconf(_SC_PAGESIZE);
@@ -4803,6 +4829,12 @@ bool FileExpertSource::pin_cache_complement(
     complement_lent_slots_ = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region
     complement_lent_slots_ += stage_lent;   // and the split stages' regions: pairs the copy kept of them
     complement_ready_ = true;
+    inclusive_host_ = inclusive;
+    if (inclusive_host_) {
+        complement_lent_slots_ = inclusive_lent;
+        std::fprintf(stderr, "strata: Inclusive Host ACTIVE: immutable full mirror %.2f GiB, %lld prompt-lend slots backed\n",
+                     (double)bytes / 1073741824.0, (long long)inclusive_lent);
+    }
     std::fprintf(stderr, "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s\n",
                  complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
@@ -4857,6 +4889,7 @@ bool FileExpertSource::has_resident(int64_t layer, int64_t expert) const {
 
 bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bounce) {
     err.clear();
+    if (inclusive_host_) return true; // no exchange buffers or rotation for an immutable mirror
     if (n <= xstage_cap_) return true;
     if (!staged_.empty()) { err = "FileExpertSource: exchange buffers are in use"; return false; }
     if (exchange_storage_.active()) {
@@ -4933,6 +4966,7 @@ uint8_t* FileExpertSource::exchange_buffer(int64_t q, int64_t layer) const {
 }
 
 bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q) {
+    if (inclusive_host_) return false;
     if (out < 0 || out >= n_expert_ || !has_resident(layer, in) || has_resident(layer, out) ||
         exchange_buffer(q, layer) == nullptr) return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
@@ -4948,6 +4982,7 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
 
 bool FileExpertSource::stage_exchanges(const int32_t* layers, const int32_t* ins, const int32_t* outs,
                                        const int64_t* qs, size_t n) {
+    if (inclusive_host_) return n == 0;
     if (n == 0) return true;
     if (layers == nullptr || ins == nullptr || outs == nullptr || qs == nullptr) return false;
     for (size_t i = 0; i < n; ++i) {
@@ -4978,6 +5013,7 @@ bool FileExpertSource::stage_exchanges(const int32_t* layers, const int32_t* ins
 }
 
 bool FileExpertSource::soft_commit_exchanges() {
+    if (inclusive_host_) return staged_.empty();
     if (staged_.empty()) return true;
     if (exchange_storage_.active() || !xstage_pinned_ || xstage_ == nullptr || !complement_pinned_ || complement_device_ == nullptr)
         return false;
@@ -5004,6 +5040,10 @@ void FileExpertSource::fs_hold_staged(bool hold) {
 }
 
 int64_t FileExpertSource::commit_exchanges() {
+    if (inclusive_host_) {
+        if (!staged_.empty()) std::abort(); // impossible: a mirror never stages ownership exchanges
+        return 0;
+    }
     int64_t n = 0;
     fs_hold_staged(true);   // #2134: both experts' bytes move (in's place takes out's bytes, out leaves its buffer)
     for (const Exchange& x : staged_)
@@ -5035,6 +5075,7 @@ int64_t FileExpertSource::commit_exchanges() {
 }
 
 bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) {
+    if (inclusive_host_) return false;
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
         layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out)
         return false;
@@ -5057,6 +5098,7 @@ bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) 
 }
 
 bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_t out) {
+    if (inclusive_host_) return false;
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
         layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out)
         return false;
@@ -5086,6 +5128,7 @@ bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_
 // `in`'s bytes (src) into `out`'s place of the compact copy, and the two offsets swapped - the checks again, as the caller
 // may have read `src` a while ago (149-prefetch: ram_install)
 bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, const uint8_t* src) {
+    if (inclusive_host_) return false;
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
         layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out || src == nullptr)
         return false;
@@ -5110,6 +5153,7 @@ bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, 
 // ---- 149-prefetch: staged promotions.  The read of `in` runs on this source's own thread (one at a time: the drive's
 // queue stays the decode's first); the install is the decode thread's (ram_install, at a window boundary).
 bool FileExpertSource::ram_stage(int64_t layer, int64_t in, int64_t out) {
+    if (inclusive_host_) return false;
     if (!complement_ready_ || complement_host_ == nullptr || layer < 0 || layer >= n_layers_ || in < 0 || out < 0 ||
         in >= n_expert_ || out >= n_expert_ || in == out)
         return false;
@@ -5174,6 +5218,7 @@ void FileExpertSource::ram_worker() {
 }
 
 int64_t FileExpertSource::ram_install(const int32_t* host_res, int64_t n_expert) {
+    if (inclusive_host_) return 0;
     std::vector<std::unique_ptr<RamJob>> done;
     {
         std::lock_guard<std::mutex> lk(ram_mu_);
@@ -5222,6 +5267,10 @@ int FileExpertSource::tier_of(int64_t layer, int64_t expert) const {
 }
 
 void FileExpertSource::commit_copies() {
+    if (inclusive_host_) {
+        if (!staged_.empty()) std::abort(); // impossible: a mirror never stages ownership exchanges
+        return;
+    }
     fs_hold_staged(true);   // #2134: held until commit_flip has pointed `out` at its new place
     if (exchange_storage_.active()) return;   // STRATA_EXCHANGE_ROTATE: ownership moves in commit_flip, nothing to copy
     for (const Exchange& x : staged_) {
@@ -5234,6 +5283,10 @@ void FileExpertSource::commit_copies() {
 }
 
 int64_t FileExpertSource::commit_flip() {
+    if (inclusive_host_) {
+        if (!staged_.empty()) std::abort(); // impossible: a mirror never stages ownership exchanges
+        return 0;
+    }
     int64_t n = 0;
     fs_hold_staged(true);   // (already held by commit_copies; idempotent)
     for (const Exchange& x : staged_) {
@@ -5375,11 +5428,33 @@ bool ExpertDispatch::fetch_can(int64_t layer) const {
     if (!(fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr && plan->pcie_mode == 2 &&
           plan->dst2 != nullptr && peer == nullptr && remote_count == 0 && fs == nullptr && pcie_num > 0 &&
           src != nullptr && src->pcie_layer(layer))) return false;
+    if (fetch_inclusive) {
+        const auto* file = dynamic_cast<const FileExpertSource*>(src);
+        return file && file->inclusive_host_active() && !file->exchanges_pending();
+    }
     if (!fetch_resident) return true;
     const auto* file = dynamic_cast<const FileExpertSource*>(src);
     return file != nullptr && file->complement_ready() && plan->fetch_copyback != nullptr &&
            file->exchange_capacity() > (int64_t) fetch_exchanges.size() &&
            (!file->exchanges_pending() || fetch_exchange_active);
+}
+
+bool ExpertDispatch::finish_inclusive_fetch(std::string& err) {
+    if (!inclusive_updates.empty()) {
+        if (!plan || !plan->fetch_window_complete || !plan->fetch_pending_overwrite ||
+            !inclusive_updates.commit(res_mut, usage.size(), res_dirty_idx)) {
+            err = "Inclusive Host: invalid or incomplete direct-fetch mapping publication";
+            std::fprintf(stderr, "%s\n", err.c_str());
+            std::abort(); // overwritten GPU bytes must not be reused under the old map
+        }
+        res_dirty = true;
+        plan->fetch_pending_overwrite = false;
+    }
+    if (fetch_diag.epoch && fetch_diag.epoch != fetch_diag_emitted) {
+        fetch_diag.emit();
+        fetch_diag_emitted = fetch_diag.epoch;
+    }
+    return true;
 }
 
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
@@ -5577,9 +5652,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
+    if (d.plan && d.plan->fetch_window_active && d.plan->fetch_window_epoch != d.fetch_diag.epoch) {
+        d.fetch_diag.begin(d.plan->fetch_window_epoch);
+        d.fetch_dampener.begin(d.plan->fetch_window_epoch);
+    }
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+            if (ids[i] >= 0 && ids[i] < d.n_expert) {
+                const size_t idx = (size_t)d.layers * (size_t)d.n_expert + (size_t)ids[i];
+                d.usage[idx] += 1.0f;
+                if (d.plan && d.plan->fetch_window_active) d.fetch_dampener.observe(idx);
+            }
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
@@ -5745,7 +5828,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         if (d.fetch_admit > 0 && P.dst2 != nullptr)
             for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging
-        if (fetch_on && fetches > 0 && !d.fetch_resident && (size_t) d.layers < d.fetch_avail.size())
+        if (fetch_on && fetches > 0 && !d.fetch_resident &&
+            (!(d.fetch_inclusive || d.fetch_dampener.enabled()) || P.fetch_overwrite_safe) &&
+            (size_t) d.layers < d.fetch_avail.size())
             d.fetch_avail[(size_t) d.layers] = 1;
         if (fetch_on && fetches > 0) {
             // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert
@@ -5754,23 +5839,31 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (d.fetch_mark.size() != (size_t) d.n_expert) d.fetch_mark.assign((size_t) d.n_expert, 0);
             for (int64_t i = 0; i < n; ++i)
                 if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 1;
+            auto victim_score = [&](int32_t e) {
+                const size_t idx = lb + (size_t)e;
+                return d.fetch_dampener.victim(idx, use[e], d.fetch_pin && d.fetch_pin[idx] != 0);
+            };
             int cq[64], nc = 0;
             for (int q = 0; q < fetches; ++q) {
                 const int32_t e = ids[pcie_i0[q]];
                 if (use[e] >= d.fetch_min && (d.in_flight.empty() || d.in_flight[lb + (size_t) e] == 0) &&
-                    (!d.fetch_resident || resident_file->has_resident(d.layers, e))) cq[nc++] = q;
+                    (!d.fetch_resident || resident_file->has_resident(d.layers, e))) {
+                    if (d.fetch_dampener.candidate(lb + (size_t)e)) cq[nc++] = q;
+                    else ++d.fetch_diag.dampened;
+                }
             }
             std::stable_sort(cq, cq + nc, [&](int a, int b) { return use[ids[pcie_i0[a]]] > use[ids[pcie_i0[b]]]; });
             int32_t vic[64];
             int nv = 0;
             for (int32_t e = 0; e < (int32_t) d.n_expert && nc > 0; ++e) {
                 if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0 ||
-                    (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0) ||
+                    (!d.fetch_dampener.enabled() && d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0) ||
+                    !d.fetch_dampener.evictable(lb + (size_t)e) ||
                     (d.fetch_resident && resident_file->has_resident(d.layers, e))) continue;
                 if (nv < nc) vic[nv++] = e;
-                else if (use[e] < use[vic[nv - 1]]) vic[nv - 1] = e;
+                else if (victim_score(e) < victim_score(vic[nv - 1])) vic[nv - 1] = e;
                 else continue;
-                for (int j = nv - 1; j > 0 && use[vic[j]] < use[vic[j - 1]]; --j) std::swap(vic[j], vic[j - 1]);
+                for (int j = nv - 1; j > 0 && victim_score(vic[j]) < victim_score(vic[j - 1]); --j) std::swap(vic[j], vic[j - 1]);
             }
             struct Admission { int pcie_q; int32_t in, out, slot; int64_t exchange_q; };
             Admission admitted[64];
@@ -5781,15 +5874,30 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int j = 0; j < nc && j < nv && na < 64 && (!d.fetch_resident || na < exchange_room); ++j) {
                 const int q = cq[j];
                 const int32_t e = ids[pcie_i0[q]], v = vic[j];
-                if (use[e] < use[v] + d.fetch_margin) break;
+                if (use[e] < victim_score(v) + d.fetch_margin) break;
                 const int32_t slot = d.res_mut[lb + (size_t) v];
                 if (slot < 0) continue;
+                if ((d.fetch_inclusive || d.fetch_dampener.enabled()) &&
+                    (!P.fetch_window_active || !P.fetch_overwrite_safe)) {
+                    ++d.fetch_diag.fetch_skipped_unsafe_overwrite;
+                    continue;
+                }
+                if (!d.fetch_dampener.reserve(bb, d.fetch_resident, d.fetch_resident && na == 0)) {
+                    ++d.fetch_diag.dampened;
+                    continue;
+                }
+                if (d.fetch_inclusive &&
+                    !d.inclusive_updates.reserve(d.res_mut, d.usage.size(),
+                        {(int32_t)(lb + (size_t)e), (int32_t)(lb + (size_t)v), slot})) {
+                    ++d.fetch_diag.fetch_skipped_unsafe_overwrite;
+                    continue;
+                }
                 admitted[na] = {q, e, v, slot, exchange_used + na};
                 if (d.fetch_resident && resident_file->exchange_buffer(admitted[na].exchange_q, d.layers) == nullptr)
                     continue;
                 ++na;
             }
-            if (d.fetch_resident && na > 0) {
+            if (d.fetch_resident && !d.fetch_inclusive && na > 0) {
                 const uint8_t* copy_src[64];
                 uint8_t* copy_dst[64];
                 int32_t copy_layers[64], copy_in[64], copy_out[64];
@@ -5804,6 +5912,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     copy_out[j] = a.out;
                     copy_q[j] = a.exchange_q;
                 }
+                d.fetch_diag.copyback_bytes += (uint64_t)na * bb;
+                ++d.fetch_diag.copyback_syncs;
                 if (P.fetch_copyback == nullptr || !P.fetch_copyback(P.ctx, copy_src, copy_dst, na, (size_t) bb)) {
                     std::fprintf(stderr, "strata: resident ADAPT_FETCH could not preserve evicted experts; using the PCIe staging path\n");
                     na = 0;
@@ -5821,12 +5931,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const size_t dst = lb + (size_t) a.in, src = lb + (size_t) a.out;
                 P.dst2[a.pcie_q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[a.slot]
                                                                                           : (size_t) a.slot * (size_t) d.cache_blob));
-                d.res_mut[src] = -1;   // kNotResident; the RAM ownership exchange commits after the graph finishes
-                d.res_mut[dst] = a.slot;
+                if (d.fetch_inclusive) {
+                    // The slot is written by fetch_blobs on the graph stream. Neither residency
+                    // table changes until the graph completes; there is no later physical-layer visit.
+                    P.fetch_pending_overwrite = true;
+                } else {
+                    d.res_mut[src] = -1;
+                    d.res_mut[dst] = a.slot;
+                    d.res_dirty = true;
+                    d.res_dirty_idx.push_back((int32_t)src);
+                    d.res_dirty_idx.push_back((int32_t)dst);
+                }
                 ++d.fetch_admitted;
-                d.res_dirty = true;
-                d.res_dirty_idx.push_back((int32_t) src);
-                d.res_dirty_idx.push_back((int32_t) dst);
+                ++d.fetch_diag.admitted;
+                d.fetch_dampener.admitted(dst, src);
                 if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) dst, a.slot);
             }
             for (int64_t i = 0; i < n; ++i)
