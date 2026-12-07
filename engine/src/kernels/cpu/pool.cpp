@@ -1669,6 +1669,10 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
+        const bool dep_mode = dep_on_ && !static_slices_ && numa_n_ == 0 && n_ > 1 &&
+                              !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type);
+        const bool use_ready = ready_ != nullptr && dep_mode;
+        if (use_ready) wait_parked("before preparing a ready DAG batch");
         mjobs_ = jobs + b0;
         nfmt_ = &f;
         narithmetic_ = arithmetic;
@@ -1701,7 +1705,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                 shared_tq_cache_valid_ = tq_act_cache_build(*shared_tq_cache_, unique.data(), unique_count,
                                                             (int) f.n_embd);
         }
-        if (dep_on_ && !static_slices_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
+        if (dep_mode) {
             // BW-G (STRATA_POOL_DEP=1): the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
             const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
             dep_nb_ = nb;
@@ -1711,9 +1715,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                 static std::atomic_flag ready_reported = ATOMIC_FLAG_INIT;
                 if (!ready_reported.test_and_set(std::memory_order_relaxed))
                     std::fprintf(stderr, "strata cpu pool: ready DAG mode 10 active\n");
-                // Previous ready drains own tickets until they return. Never
-                // reset slots while any participant can still access this DAG.
-                wait_parked("before a ready DAG reset");
+                // Previous ready drains have parked before the batch buffers/cache are rewritten.
                 ready_fused_quant_ = fused_swiglu_q8_on_;
                 if (ready_fused_quant_) {
                     for (int e = 0; e < nb; ++e) {

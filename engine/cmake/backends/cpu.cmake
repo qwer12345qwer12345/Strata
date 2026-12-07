@@ -573,7 +573,7 @@ if(STRATA_BUILD_TESTS)
     target_compile_options(cpu_pool_opt_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
   endif()
   add_test(NAME cpu_pool_opt_test COMMAND cpu_pool_opt_test)
-  set_tests_properties(cpu_pool_opt_test PROPERTIES TIMEOUT 300)
+  set_tests_properties(cpu_pool_opt_test PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
 
   add_executable(expert_parity src/kernels/cpu/expert_parity.cpp)
   target_link_libraries(expert_parity PRIVATE strata_kernels_cpu)

@@ -267,6 +267,10 @@ void test_ready_dag_tsan() {
 } // namespace
 
 int main() {
+    if (!native_experts_available()) {
+        std::puts("SKIP cpu_pool_opt_test: native CPU expert backend unavailable");
+        return 77;
+    }
     test_tq_shared_unpack();
     test_fused_swiglu_q8_1();
     test_guided_bounds();
