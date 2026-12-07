@@ -4561,7 +4561,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
                 return;
             }
             g_tq2_gpu_host_stats.gu_pair_fallback_launches.fetch_add(1, std::memory_order_relaxed);
-            if (!g_tq2_gpu_fallback_note.exchange(true, std::memory_order_relaxed))
+            if (!g_tq2_gpu_gu_fallback_note.exchange(true, std::memory_order_relaxed))
                 std::fprintf(stderr, "strata tq2-gpu: GU_PAIR requested but not dispatched (mode=%d, sm86/shape/legacy/staging guard); using baseline launch_gu<144>\\n", requested);
         }
 #endif
@@ -4668,7 +4668,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
                 return;
             }
             g_tq2_gpu_host_stats.down_rows_fallback_launches.fetch_add(1, std::memory_order_relaxed);
-            if (!g_tq2_gpu_fallback_note.exchange(true, std::memory_order_relaxed))
+            if (!g_tq2_gpu_down_fallback_note.exchange(true, std::memory_order_relaxed))
                 std::fprintf(stderr, "strata tq2-gpu: DOWN_ROWS requested but not dispatched (rows=%d subwarp=%d, sm86/shape/legacy/staging guard); using baseline launch_down<144>\\n", rows, subwarp);
         }
 #endif
@@ -6868,6 +6868,67 @@ int sm75_down_em(int em0, int64_t cap_groups) {
 #else
 int sm75_down_em(int em0, int64_t) { return em0; }
 #endif
+
+NativeExpertTq2GpuStats native_expert_tq2_gpu_stats() noexcept {
+    NativeExpertTq2GpuStats out{};
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    out.gu_pair_launches = g_tq2_gpu_host_stats.gu_pair_launches.load(std::memory_order_relaxed);
+    out.gu_pair_blocks = g_tq2_gpu_host_stats.gu_pair_blocks.load(std::memory_order_relaxed);
+    out.gu_pair_fallback_launches = g_tq2_gpu_host_stats.gu_pair_fallback_launches.load(std::memory_order_relaxed);
+    out.down_rows_launches = g_tq2_gpu_host_stats.down_rows_launches.load(std::memory_order_relaxed);
+    out.down_rows_blocks = g_tq2_gpu_host_stats.down_rows_blocks.load(std::memory_order_relaxed);
+    out.down_rows_fallback_launches = g_tq2_gpu_host_stats.down_rows_fallback_launches.load(std::memory_order_relaxed);
+    unsigned long long dev[3] = {};
+    if (cudaMemcpyFromSymbol(dev, g_tq2_gpu_device_stats, sizeof(dev), 0, cudaMemcpyDeviceToHost) == cudaSuccess) {
+        out.gu_pair_entries = dev[0];
+        out.gu_pair_fallback_entries = dev[1];
+        out.down_rows_entries = dev[2];
+    } else {
+        (void) cudaGetLastError();
+    }
+#endif
+    return out;
+}
+
+void native_expert_tq2_gpu_reset_stats() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    g_tq2_gpu_host_stats.gu_pair_launches.store(0, std::memory_order_relaxed);
+    g_tq2_gpu_host_stats.gu_pair_blocks.store(0, std::memory_order_relaxed);
+    g_tq2_gpu_host_stats.gu_pair_fallback_launches.store(0, std::memory_order_relaxed);
+    g_tq2_gpu_host_stats.down_rows_launches.store(0, std::memory_order_relaxed);
+    g_tq2_gpu_host_stats.down_rows_blocks.store(0, std::memory_order_relaxed);
+    g_tq2_gpu_host_stats.down_rows_fallback_launches.store(0, std::memory_order_relaxed);
+    const unsigned long long zero[3] = {};
+    (void) cudaMemcpyToSymbol(g_tq2_gpu_device_stats, zero, sizeof(zero), 0, cudaMemcpyHostToDevice);
+#endif
+}
+
+bool native_expert_tq2_gpu_kernel_attributes(int kernel, int rows, int subwarp,
+                                              NativeExpertTq2GpuKernelAttributes* out) noexcept {
+    if (!out) return false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    cudaFuncAttributes a{};
+    cudaError_t e = cudaErrorInvalidValue;
+    if (kernel == 0) e = cudaFuncGetAttributes(&a, (const void*) native_gu_multi_kernel<144, true, true>);
+    else if (kernel == 1) e = cudaFuncGetAttributes(&a, (const void*) tq2_gpu_gu_pair_kernel<true>);
+    else if (kernel == 2) e = cudaFuncGetAttributes(&a, (const void*) native_down_multi_kernel<144, true, true>);
+    else if (kernel == 3 && rows == 2 && subwarp == 8) e = cudaFuncGetAttributes(&a, (const void*) tq2_gpu_down_rows_kernel<2, 8, true>);
+    else if (kernel == 3 && rows == 2 && subwarp == 16) e = cudaFuncGetAttributes(&a, (const void*) tq2_gpu_down_rows_kernel<2, 16, true>);
+    else if (kernel == 3 && rows == 2 && subwarp == 32) e = cudaFuncGetAttributes(&a, (const void*) tq2_gpu_down_rows_kernel<2, 32, true>);
+    else if (kernel == 3 && rows == 4 && subwarp == 8) e = cudaFuncGetAttributes(&a, (const void*) tq2_gpu_down_rows_kernel<4, 8, true>);
+    else if (kernel == 3 && rows == 4 && subwarp == 16) e = cudaFuncGetAttributes(&a, (const void*) tq2_gpu_down_rows_kernel<4, 16, true>);
+    else if (kernel == 3 && rows == 4 && subwarp == 32) e = cudaFuncGetAttributes(&a, (const void*) tq2_gpu_down_rows_kernel<4, 32, true>);
+    if (e != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    out->registers_per_thread = a.numRegs;
+    out->local_bytes_per_thread = a.localSizeBytes;
+    out->shared_bytes_per_block = a.sharedSizeBytes;
+    out->max_threads_per_block = a.maxThreadsPerBlock;
+    return true;
+#else
+    (void) kernel; (void) rows; (void) subwarp;
+    return false;
+#endif
+}
 
 void native_expert_set_mode(int mode, int phase) {
 #if STRATA_EXP_LAYOUTS

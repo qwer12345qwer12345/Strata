@@ -8,7 +8,7 @@ struct Tq2GpuHostStats {
     std::atomic<uint64_t> down_rows_launches{0}, down_rows_blocks{0}, down_rows_fallback_launches{0};
 };
 Tq2GpuHostStats g_tq2_gpu_host_stats;
-std::atomic<bool> g_tq2_gpu_gu_note{false}, g_tq2_gpu_down_note{false}, g_tq2_gpu_fallback_note{false};
+std::atomic<bool> g_tq2_gpu_gu_note{false}, g_tq2_gpu_down_note{false}, g_tq2_gpu_gu_fallback_note{false}, g_tq2_gpu_down_fallback_note{false};
 
 struct Tq2ApplyInput {
     int q[4];
