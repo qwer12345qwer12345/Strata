@@ -31,13 +31,17 @@ jobs:
           persist-credentials: false
       - name: Configure native CPU test build with TSan
         run: |
-          cmake -S engine --preset cpu-check-native -B build/cpu-pool-tsan \
+          cmake --preset cpu-check-native \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g -O1" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+        working-directory: engine
       - name: Build deterministic CPU pool test
-        run: cmake --build build/cpu-pool-tsan --target cpu_pool_opt_test --parallel 2
+        run: cmake --build build/cpu-check-native --target cpu_pool_opt_test --parallel 2
+        working-directory: engine
       - name: Run 24-thread TSan stress and byte-parity checks
         env:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
-        run: ctest --test-dir build/cpu-pool-tsan -R '^cpu_pool_opt_test$' --output-on-failure
+        run: ctest --test-dir build/cpu-check-native -R '^cpu_pool_opt_test
+ --output-on-failure
+        working-directory: engine
