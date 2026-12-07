@@ -832,7 +832,7 @@ if(STRATA_NATIVE_EXPERTS)
     if(STRATA_ENABLE_CUDA)
       # Gyro-M TQ2_T: independent CUDA Graph parity / SM86 shape sweep (configure with -DCMAKE_CUDA_ARCHITECTURES=86).
       add_executable(tq2_ampere_bench src/kernels/tq2_ampere_bench.cpp)
-      target_include_directories(tq2_ampere_bench PRIVATE include third_party/ggml)
+      target_include_directories(tq2_ampere_bench PRIVATE include third_party/ggml ${_strata_gpu_include_directories})
       target_link_libraries(tq2_ampere_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
       if(STRATA_BUILD_TESTS)
         add_test(NAME tq2_ampere_parity COMMAND tq2_ampere_bench --check)
