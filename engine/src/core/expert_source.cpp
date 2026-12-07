@@ -5977,9 +5977,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // P2: all local GPU/PCIe/Foresight classifications and plan publication are complete.
     // GPU expert rows are unweighted. Only final CPU rows can be removed. The
     // mapped weight table is returned before the verifier raises its CPU flag.
-    if (d.plan != nullptr && d.plan->p2_weights != nullptr && d.plan->p2_stats != nullptr &&
-        d.peer == nullptr && d.remote_count == 0) {
+    const bool p2_pruning = d.plan != nullptr && d.plan->p2_weights != nullptr && d.plan->p2_stats != nullptr &&
+                            d.peer == nullptr && d.remote_count == 0;
+    if (p2_pruning) {
         const auto& cfg = p2::runtime_config();
+        d.plan->p2_stats->cpu_jobs_before += p2::cpu_job_count(ids, kind, n, MAXT);
         for (int64_t t = 0; t < n_tok; ++t)
             p2::prune_cpu_row(d.plan->p2_weights + t*k, kind + t*k, (int) k, cfg.miss,
                               d.plan->p2_protect, *d.plan->p2_stats);
@@ -6220,6 +6222,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     const auto c3 = std::chrono::steady_clock::now();
     if (d.plan != nullptr) d.plan->cpu_jobs = njobs;
+    if (p2_pruning) d.plan->p2_stats->cpu_jobs_submitted += njobs;
     pt("run", njobs);
     if (njobs > 0 && npend == 0) {
         if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
