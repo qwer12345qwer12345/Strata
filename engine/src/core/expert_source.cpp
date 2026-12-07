@@ -5829,7 +5829,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (d.fetch_admit > 0 && P.dst2 != nullptr)
             for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging
         if (fetch_on && fetches > 0 && !d.fetch_resident &&
-            (!(d.fetch_inclusive || d.fetch_dampener.enabled()) || P.fetch_overwrite_safe) &&
+            (!(d.fetch_inclusive || d.fetch_dampener.enabled() || P.p2_prior_active) || P.fetch_overwrite_safe) &&
             (size_t) d.layers < d.fetch_avail.size())
             d.fetch_avail[(size_t) d.layers] = 1;
         if (fetch_on && fetches > 0) {
@@ -5877,7 +5877,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (use[e] < victim_score(v) + d.fetch_margin) break;
                 const int32_t slot = d.res_mut[lb + (size_t) v];
                 if (slot < 0) continue;
-                if ((d.fetch_inclusive || d.fetch_dampener.enabled()) &&
+                if ((d.fetch_inclusive || d.fetch_dampener.enabled() || P.p2_prior_active) &&
                     (!P.fetch_window_active || !P.fetch_overwrite_safe)) {
                     ++d.fetch_diag.fetch_skipped_unsafe_overwrite;
                     continue;
