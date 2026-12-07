@@ -54,9 +54,12 @@ void test_tq_shared_unpack() {
         activations[(size_t) t] = bytes.data();
     }
 
+    std::array<const void*, kTokens + 1> shared_inputs{};
+    for (int t = 0; t < kTokens; ++t) shared_inputs[(size_t) t] = activations[(size_t) t];
+    shared_inputs[kTokens] = activations[0]; // two experts refer to the same activation pointer
     TqActCache cache;
-    require(tq_act_cache_build(cache, activations.data(), kTokens, kTqN), "build shared TQ cache");
-    require(cache.count == kTokens && cache.n == kTqN, "shared TQ cache dimensions");
+    require(tq_act_cache_build(cache, shared_inputs.data(), kTokens + 1, kTqN), "build shared TQ cache");
+    require(cache.count == kTokens && cache.n == kTqN, "shared TQ cache pointer deduplication");
     for (int t = 0; t < kTokens; ++t) {
         tq_detail::TqAct reference;
         tq_detail::unpack_act(activations[(size_t) t], kTqN, reference);
@@ -143,11 +146,17 @@ void test_fused_swiglu_q8_1() {
         fill_q4_1_row(blob.data() + fmt.up_off + (size_t) r * fmt.gu_row, r * 5 + 9);
     }
 
-    std::array<float, 32> input{};
-    for (int i = 0; i < 32; ++i) input[(size_t) i] = (float) ((i * 13) % 23 - 11) * 0.0625f;
-    std::vector<uint8_t> act_storage(fmt.act_bytes);
-    native_quant_act(fmt, input.data(), act_storage.data());
-    const void* activations[1] = {act_storage.data()};
+    constexpr int kQuantTokens = 3;
+    std::array<std::array<float, 32>, kQuantTokens> input{};
+    std::array<std::vector<uint8_t>, kQuantTokens> act_storage;
+    std::array<const void*, kQuantTokens> activations{};
+    for (int t = 0; t < kQuantTokens; ++t) {
+        for (int i = 0; i < 32; ++i)
+            input[(size_t) t][(size_t) i] = (float) ((i * 13 + t * 7) % 23 - 11) * 0.0625f;
+        act_storage[(size_t) t].resize(fmt.act_bytes);
+        native_quant_act(fmt, input[(size_t) t].data(), act_storage[(size_t) t].data());
+        activations[(size_t) t] = act_storage[(size_t) t].data();
+    }
 
     int bounds[11]{};
     require(ReadyExpertDag::build_guided_bounds(kQ8Rows / 32, 10, bounds), "build fused Q8_1 block slices");
@@ -155,18 +164,24 @@ void test_fused_swiglu_q8_1() {
         require(bounds[p] < bounds[p + 1], "fused slice is non-empty");
 
     auto compare = [&] {
-        std::array<float, kQ8Rows> full_fp32{};
-        float* full_ptrs[1] = {full_fp32.data()};
-        native_gu_rows(fmt, blob.data(), activations, 1, full_ptrs, 0, kQ8Rows);
-        std::vector<uint8_t> reference(fmt.h_bytes);
-        native_quant_h(fmt, full_fp32.data(), reference.data());
-
-        std::vector<uint8_t> fused(fmt.h_bytes, 0);
-        void* fused_ptrs[1] = {fused.data()};
+        std::array<std::array<float, kQ8Rows>, kQuantTokens> full_fp32{};
+        float* full_ptrs[kQuantTokens];
+        std::vector<uint8_t> reference((size_t) kQuantTokens * fmt.h_bytes);
+        std::vector<uint8_t> fused((size_t) kQuantTokens * fmt.h_bytes, 0);
+        void* fused_ptrs[kQuantTokens];
+        for (int t = 0; t < kQuantTokens; ++t) {
+            full_ptrs[t] = full_fp32[(size_t) t].data();
+            native_quant_h(fmt, full_fp32[(size_t) t].data(), reference.data() + (size_t) t * fmt.h_bytes);
+            fused_ptrs[t] = fused.data() + (size_t) t * fmt.h_bytes;
+        }
+        native_gu_rows(fmt, blob.data(), activations.data(), kQuantTokens, full_ptrs, 0, kQ8Rows);
+        // Recompute the reference from the full FP32 Gu result.
+        for (int t = 0; t < kQuantTokens; ++t)
+            native_quant_h(fmt, full_fp32[(size_t) t].data(), reference.data() + (size_t) t * fmt.h_bytes);
         for (int p = 0; p < 10; ++p) {
             const int r0 = bounds[p] * 32;
             const int r1 = bounds[p + 1] * 32;
-            require(native_gu_quant_rows(fmt, blob.data(), activations, 1, fused_ptrs, r0, r1,
+            require(native_gu_quant_rows(fmt, blob.data(), activations.data(), kQuantTokens, fused_ptrs, r0, r1,
                                          NativeArithmetic::Default),
                     "fused Gu/SwiGLU/Q8_1 slice");
         }
@@ -179,7 +194,7 @@ void test_fused_swiglu_q8_1() {
     for (int w = 0; w < kThreads; ++w)
         workers.emplace_back([&] { for (int repeat = 0; repeat < 6; ++repeat) compare(); });
     for (auto& worker : workers) worker.join();
-    std::puts("PASS fused-swiglu-q8_1: Q4_1 32->640, 10 block-aligned tiles, full-path vs fused memcmp; 24-thread stress");
+    std::puts("PASS fused-swiglu-q8_1: Q4_1 3 tokens x 640 rows, 10 block-aligned tiles, full-path vs fused memcmp; 24-thread stress");
 }
 
 void test_guided_bounds() {
