@@ -6,6 +6,21 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from l2 import reference_controller as controller
 from l2 import runtime_config
 
+def configure_session_storage(cfg):
+ """Disable both the gateway archive and the engine SSD spill in RAM-only mode."""
+ ram_only = str(cfg.get('env',{}).get('STRATA_CONV_DISK','1')) == '0'
+ if not ram_only:
+  return False, None
+ cfg.pop('slot_save_path',None)
+ cfg['env']['STRATA_L2_WRITER_BUDGET_MIB']='0'
+ for key in ('args','user_args'):
+  args=list(cfg.get(key,[]))
+  for flag in ('--conversation-spill-dir','--expert-profile-save'):
+   while flag in args:
+    i=args.index(flag);del args[i:i+2]
+  cfg[key]=runtime_config.set_options(args,{'--conversation-spill-mib':0})
+ return True, None
+
 def main():
  ap=argparse.ArgumentParser();ap.add_argument('--profile',required=True);ap.add_argument('--ready-file');ap.add_argument('--shutdown-timeout',default='30');a=ap.parse_args()
  cfg=json.loads(Path(a.profile).read_text());port=int(cfg.get('port',8095));backend_port=int(cfg.get('l2_backend_port',8096))
@@ -21,12 +36,14 @@ def main():
  settings=cfg.get('startup_benchmark') or {}
  output=Path(settings.get('output_dir',output))
  cfg.pop('startup_benchmark',None)
- archive = Path(cfg.get('slot_save_path') or Path.home()/'.local/share/strata/sessions-pr5500-0.1.65').expanduser().resolve()
- archive.mkdir(mode=0o700, parents=True, exist_ok=True)
- cfg['slot_save_path'] = str(archive)
+ ram_only, archive = configure_session_storage(cfg)
+ if not ram_only:
+  archive = Path(cfg.get('slot_save_path') or Path.home()/'.local/share/strata/sessions-pr5500-0.1.65').expanduser().resolve()
+  archive.mkdir(mode=0o700, parents=True, exist_ok=True)
+  cfg['slot_save_path'] = str(archive)
  cfg['env'].setdefault('STRATA_SESSION_V2', '1')
  cfg['env'].setdefault('STRATA_SESSION_V3', '1')
- if boot_profiles and '--loop-adapter' not in cfg.get('args', []):
+ if not ram_only and boot_profiles and '--loop-adapter' not in cfg.get('args', []):
   cfg['env'].setdefault('STRATA_CONV_DISK', '1')
   cfg['env'].setdefault('STRATA_CONV_DISK_DIR', str(archive / '.parked'))
   Path(cfg['env']['STRATA_CONV_DISK_DIR']).mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -63,7 +80,9 @@ def main():
   else:raise RuntimeError('Upstream readiness timeout')
   if proc.poll() is not None:raise RuntimeError(f'Upstream exited: {proc.returncode}')
   controller.ENGINE_URL=upstream;controller.LISTEN_HOST=cfg.get('host','0.0.0.0');controller.LISTEN_PORT=port
-  controller.SESSION_DIR=cfg['slot_save_path'];controller.INDEX_FILE=str(Path(controller.SESSION_DIR)/'index.json')
+  controller.ARCHIVE_ENABLED=not ram_only
+  if not ram_only:
+   controller.SESSION_DIR=cfg['slot_save_path'];controller.INDEX_FILE=str(Path(controller.SESSION_DIR)/'index.json')
   controller.CACHE_BUDGET=int(cfg.get('l2_disk_budget_mib',32768))*1024**2
   server=controller.ThreadingHTTPServer((controller.LISTEN_HOST,port),controller.ControllerHandler);server.daemon_threads=True
   images=health.get('images') if isinstance(health,dict) else None
@@ -83,7 +102,7 @@ def main():
   def watch():
    proc.wait();server.shutdown()
   threading.Thread(target=watch,daemon=True).start()
-  print(json.dumps({'l2':'ready','host':controller.LISTEN_HOST,'port':port,'backend_port':backend_port,'prior':cfg.get('env',{}).get('STRATA_ROUTE_PRIOR'),'session_v2':cfg.get('env',{}).get('STRATA_SESSION_V2'),'session_v3':cfg.get('env',{}).get('STRATA_SESSION_V3'),'disk_budget_mib':controller.CACHE_BUDGET//1024**2,'writer_budget_mib':int(cfg['env']['STRATA_L2_WRITER_BUDGET_MIB'])}),flush=True)
+  print(json.dumps({'l2':'ready','host':controller.LISTEN_HOST,'port':port,'backend_port':backend_port,'prior':cfg.get('env',{}).get('STRATA_ROUTE_PRIOR'),'session_v2':cfg.get('env',{}).get('STRATA_SESSION_V2'),'session_v3':cfg.get('env',{}).get('STRATA_SESSION_V3'),'disk_budget_mib':0 if ram_only else controller.CACHE_BUDGET//1024**2,'writer_budget_mib':int(cfg['env']['STRATA_L2_WRITER_BUDGET_MIB']),'ram_only':ram_only}),flush=True)
   def reap_commits():
    while proc.poll() is None:
     time.sleep(0.1)

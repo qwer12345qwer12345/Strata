@@ -12,6 +12,7 @@ SESSION_DIR=os.environ.get('STRATA_SESSION_DIR','./sessions')
 INDEX_FILE=os.path.join(SESSION_DIR,'index.json')
 CACHE_BUDGET=int(os.environ.get('STRATA_L2_DISK_BUDGET_MIB','32768'))*1024**2
 MAX_ARCHIVES=32
+ARCHIVE_ENABLED=True
 state={'current_family':None,'current_chain':None,'current_file':None,'dirty':False}
 state_lock=threading.RLock()
 request_lock=threading.Lock()
@@ -57,6 +58,7 @@ def cache_body(body):return {k:body[k] for k in ('messages','tools','chat_templa
 def cacheable_response(data):
  return isinstance(data,dict) and 'error' not in data and not data.get('strata_generation_failure')
 def handle_turn(body):
+ if not ARCHIVE_ENABLED:return None
  settle_archive()
  hs=chain_hashes(body.get('messages'));row=find_entry(load_index(),family(body),hs)
  if not row or (pending_archive and row['filename']==pending_archive[1]['filename']):return None
@@ -103,6 +105,7 @@ def settle_archive():
 
 def after_turn(body,response_ok):
  global pending_archive
+ if not ARCHIVE_ENABLED:return
  if not response_ok:return
  settled=settle_archive()
  idx=load_index();fp=family(body);hs=chain_hashes(body.get('messages'));row=find_entry(idx,fp,hs)
@@ -285,7 +288,7 @@ class ControllerHandler(BaseHTTPRequestHandler):
   finally:request_lock.release()
 
 def main():
- os.makedirs(SESSION_DIR,mode=0o700,exist_ok=True)
+ if ARCHIVE_ENABLED:os.makedirs(SESSION_DIR,mode=0o700,exist_ok=True)
  server=ThreadingHTTPServer((LISTEN_HOST,LISTEN_PORT),ControllerHandler);server.daemon_threads=True
  print(f'[l2] streaming Chat Completions {LISTEN_HOST}:{LISTEN_PORT} -> {ENGINE_URL}',flush=True)
  server.serve_forever()
