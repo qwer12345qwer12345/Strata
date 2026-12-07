@@ -1,4 +1,5 @@
 #include "strata/core/p2_cache_policy.hpp"
+#include "strata/core/adapt_coverage_rules.hpp"
 #include "strata/core/fetch_dampener.hpp"
 #include "strata/core/inclusive_host.hpp"
 #include "strata/core/loop_slot_lifecycle.hpp"
@@ -15,6 +16,13 @@ int main() {
     check(!p2_fraction(nullptr, 0, 1) && !p2_fraction("nan", 0, 1) && !p2_fraction("0.8junk", 0, 1));
     check(p2_fraction("-1", 0, 1) == 0 && p2_fraction("2", 0, 1) == 1);
     const auto decay = p2_fraction("0.85", 0, 1); check(decay.has_value());
+    constexpr double pairs=48*384;
+    check(!adapt_mid_coverage_applies(2240/pairs,nullptr,true));
+    check(!adapt_mid_coverage_applies(2764/pairs,nullptr,true));
+    check(adapt_mid_coverage_applies(2765/pairs,nullptr,true));
+    check(adapt_mid_coverage_applies(2867/pairs,nullptr,true));
+    check(!adapt_mid_coverage_applies(2867/pairs,"0",true));
+    std::puts("production coverage boundary 2764/2765: PASS");
     std::vector<Step> steps;
     for (int l=0; l<32; ++l) steps.push_back({l,0});
     for (int l=16; l<32; ++l) steps.push_back({l,1});
