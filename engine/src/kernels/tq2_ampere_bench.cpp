@@ -192,13 +192,19 @@ bool run_gu(Case& c, int iters) {
     K::NativeExpertTq2GpuKernelAttributes ba{}, oa{};
     const bool attrs = K::native_expert_tq2_gpu_kernel_attributes(0, 1, 8, &ba) &&
                        K::native_expert_tq2_gpu_kernel_attributes(1, 1, 8, &oa);
-    const bool pass = st.gu_pair_launches == 1 && eg.max_abs == 0.0 && eu.max_abs == 0.0 &&
+    const double pair_entries_per_run = (double) st.gu_pair_entries / oe;
+    const double fallback_entries_per_run = (double) st.gu_pair_fallback_entries / oe;
+    const bool counts_ok = c.nt <= 6
+        ? (std::fabs(pair_entries_per_run - c.nt) < 1e-9 && fallback_entries_per_run < 1e-9)
+        : (pair_entries_per_run < 1e-9 && std::fabs(fallback_entries_per_run - c.nt) < 1e-9);
+    const bool pass = attrs && st.gu_pair_launches == 1 && st.gu_pair_fallback_launches == 0 &&
+                      counts_ok && eg.max_abs == 0.0 && eu.max_abs == 0.0 &&
                       eg.relative_rms == 0.0 && eu.relative_rms == 0.0;
-    std::printf("GU nt=%d base=%.3fus paired=%.3fus speedup=%.3fx gate(abs=%.9g rms=%.9g) up(abs=%.9g rms=%.9g) pair_entries/run=%.2f fallback/run=%.2f ",
+    std::printf("GU nt=%d base=%.3fus paired=%.3fus speedup=%.3fx gate(abs=%.9g rms=%.9g) up(abs=%.9g rms=%.9g) launches=%llu blocks=%llu fallback_launches=%llu pair_entries/run=%.2f fallback_entries/run=%.2f ",
                 c.nt, bt, ot, ot > 0 ? bt / ot : 0.0f, eg.max_abs, eg.relative_rms, eu.max_abs, eu.relative_rms,
                 (unsigned long long) st.gu_pair_launches, (unsigned long long) st.gu_pair_blocks,
                 (unsigned long long) st.gu_pair_fallback_launches,
-                (double) st.gu_pair_entries / oe, (double) st.gu_pair_fallback_entries / oe);
+                pair_entries_per_run, fallback_entries_per_run);
     if (attrs) { print_attr("base", ba); std::printf(" "); print_attr("paired", oa); }
     std::printf(" %s\n", pass ? "PASS" : "FAIL");
     return pass;
@@ -235,9 +241,10 @@ bool run_down(Case& c, int rows, int sw, int iters) {
     const bool counts_ok = std::fabs(entries_per_run - c.nt) < 1e-9;
     const bool pass = attrs && st.down_rows_launches == 1 && st.down_rows_fallback_launches == 0 &&
                       counts_ok && e.max_abs == 0.0 && e.relative_rms == 0.0;
-    std::printf("DOWN nt=%d R=%d SW=%d base=%.3fus tuned=%.3fus speedup=%.3fx abs=%.9g rms=%.9g entries/run=%.2f ",
+    std::printf("DOWN nt=%d R=%d SW=%d base=%.3fus tuned=%.3fus speedup=%.3fx abs=%.9g rms=%.9g launches=%llu blocks=%llu fallback_launches=%llu entries/run=%.2f ",
                 c.nt, rows, sw, bt, tt, tt > 0 ? bt / tt : 0.0f, e.max_abs, e.relative_rms,
-                (double) st.down_rows_entries / te);
+                (unsigned long long) st.down_rows_launches, (unsigned long long) st.down_rows_blocks,
+                (unsigned long long) st.down_rows_fallback_launches, entries_per_run);
     if (attrs) { print_attr("base", ba); std::printf(" "); print_attr("tuned", ta); }
     std::printf(" %s\n", pass ? "PASS" : "FAIL");
     return pass;

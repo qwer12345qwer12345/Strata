@@ -95,7 +95,9 @@ switches at the current launch_gu/launch_down dispatch points.
   dynamic allocation, or host-only control objects. Host environment parsing,
   atomics, logging and cudaFuncGetAttributes remain in host functions.
 - The public NativeExpertLayout structure and existing grouped-kernel,
-  quantizer and scratch-size signatures are unchanged.
+  quantizer and scratch-size signatures are unchanged. Added APIs are
+  telemetry/resource queries plus one explicitly benchmark-only direct Down
+  launcher for the full R=1/2/4 x Subwarp=8/16/32 scan.
 - Cloud environment: nvcc is not installed; no CUDA compilation, ptxas
   resource extraction, RTX 3080 execution, or Compute Sanitizer run was
   performed. These are explicit hardware acceptance gates, not claimed tests.
