@@ -12642,6 +12642,13 @@ int main(int argc, char** argv) {
                              "no batch, layer split, pipelined windows, peer or helper GPU\n");
         return 2;
     }
+    // Prior reads the device residency table before the host planner. Do not
+    // allow a background tier to change that snapshot during a verify window.
+    if (p2_config.prior_on && !drive.d.usage.empty() &&
+        (o.adapt_async || o.adapt_async_self || adapt_overlap())) {
+        std::fprintf(stderr, "strata P2 prior: requires serial adaptation (--adapt-async 0, STRATA_ADAPT_OVERLAP=0)\n");
+        return 2;
+    }
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
