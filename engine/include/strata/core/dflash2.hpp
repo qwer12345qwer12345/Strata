@@ -21,6 +21,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -38,6 +39,11 @@ class Dflash2Drafter {
 public:
     static constexpr int kRows = 8;           ///< block rows: the anchor + 7 masks
     static constexpr int kDrafts = kRows - 1;
+#if defined(STRATA_GPU_METAL)
+    static constexpr int kContextRows = kRows;
+#else
+    static constexpr int kContextRows = 2 * kRows;  ///< committed verifier rows per CUDA/HIP decode update
+#endif
     static constexpr int kRing2048 = 2048;    ///< positions the deferred-rows buffer holds
     static constexpr int kRing = 2064;        ///< K/V slots per layer: the 2048 window + slack for rows written ahead of a rejection
 
@@ -128,14 +134,16 @@ public:
     void note_rows(const int32_t* toks, int64_t n, int64_t pos0);
     /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
-    /// The same without the wait: the rows are queued on the drafter's stream (n <= kRows) and a later context_wait() (or the next draft / context call, which
+    /// The same without the wait: the rows are queued on the drafter's stream (n <= kContextRows) and a later context_wait() (or the next draft / context call, which
     /// waits first) finds them done.  The taps must stay as they are until then.  --draft auto keeps the idle drafter current this way, overlapped with the other's draft.
     bool context_async(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     bool context_wait(std::string& err);
-    /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
+    /// One round: the new context rows (n_new in 1..kContextRows: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
     /// selector's pick and its probability).  The taps pointer must be the same device buffer on every call (graphs are captured on it).
     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+
+    uint64_t wide_rounds = 0, wide_rows = 0;
 
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
@@ -153,6 +161,7 @@ public:
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
+    int context_window() const { return window_; }
     int mask_token() const { return mask_token_; }   ///< the token whose embedding fills the block's 7 mask rows (the split engine stages the block's embeddings itself)
     const std::vector<int>& tap_layers() const { return taps_; }
     cudaStream_t stream() const { return cs_; }
@@ -171,7 +180,13 @@ private:
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd);
-    bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
+    static constexpr int kMetaBase = 32;
+    static constexpr int kMetaSize = kMetaBase + kContextRows - kRows;
+    static constexpr int context_pos(int row) { return row < kRows ? row : kMetaBase + row - kRows; }
+    bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err,
+                        bool rope = true, int row = 0, bool signal_layer = true);
+    bool record_decode_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool narrow_rope = true);
+    void stage_context_positions(int n, int64_t pos0);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
     bool capture(int n, const float* taps, std::string& err);
     bool alloc(std::string& err);
@@ -210,7 +225,7 @@ private:
     bool bound_ = false;
 
     // device buffers
-    int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
+    int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens, [32..39] extra context positions
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;
     int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
@@ -234,7 +249,8 @@ private:
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
-    cudaGraphExec_t exec_[kRows + 1] = {};
+    cudaGraphExec_t exec_[kContextRows + 1] = {};  ///< narrow warmed at startup, wide captured on first use
+    std::array<bool, kContextRows - kRows> wide_uncaptured_{};  ///< allocation failure: keep using the bounded scratch without a graph
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
@@ -253,7 +269,7 @@ private:
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last
     bool log_on_ = false;           ///< set by init_ring_log() once the pinned staging exists
     uint64_t stash_budget_ = 256ull << 20;
-    int8_t* h_logq_ = nullptr;      ///< pinned: the last update's codes [8][2560] ...
+    int8_t* h_logq_ = nullptr;      ///< pinned: the last update's codes [kContextRows][2560] ...
     float* h_logd_ = nullptr;       ///< ... and scales [8][80], filled by the update's graph
     int64_t pend_pos0_ = -1;        ///< positions the update in flight will leave in h_log*
     int pend_n_ = 0;
@@ -268,7 +284,7 @@ private:
     bool rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* missing, std::string& err);
     void stash_push(Lineage&& l);
     void invalidate_ring();                    ///< a new epoch: every slot is stale, the shadow forgets them
-    bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err);
+    bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err, bool signal_layer = true);
     int64_t ring_hi_ = 0;           ///< one past the highest position written in this epoch
     bool ctx_pending_ = false;      ///< context_async() queued rows nobody has waited for yet
     int32_t epoch_ = 0;             ///< stamped into the ring tags: a new epoch makes every older slot invalid

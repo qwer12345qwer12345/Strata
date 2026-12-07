@@ -24,6 +24,7 @@ class FakeSvc:
         self.items, self.read = items, False
         self.engine = None
         self.progress = progress
+        self.chatml_tool_guard = False
 
     def model_for(self, req):
         return "m"

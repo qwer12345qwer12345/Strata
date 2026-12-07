@@ -26,7 +26,9 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/qsa_history_probe.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -42,6 +44,8 @@
 #include <vector>
 
 namespace strata::core {
+
+class PeerExperts;
 
 /// 0.1.43 (STRATA_ADAPT_OVERLAP): the adaptive tier's copies still landing while a decode window runs.  The window's
 /// residency tables are the baseline's (the swapped-in experts are resident from the window's first layer), but their
@@ -100,6 +104,12 @@ public:
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
+    uint32_t* h_seq() const { return h_seq_; }
+    float* h_x() const { return h_x_; }
+    int32_t* h_ids() const { return h_ids_; }
+    float* h_ymiss() const { return h_ymiss_; }
+    void set_peer(PeerExperts* peer, int parity = 0);
+    bool peer_autonomous() const { return peer_autonomous_; }
 
     /// The watchdog's view of the window in flight (issue #31): the layer, the GPU's sequence, the flags.
     void diag(std::FILE* f) const;
@@ -225,6 +235,30 @@ public:
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
+    /// floats per token in a cyclic split's hand-off: the residual hand-off, then a relayed m_prev (hc x n_embd)
+    static int64_t cyclic_handoff_floats(const ModelGeometry& g) { return handoff_floats(g) + (int64_t) g.hc * g.n_embd; }
+
+    /// CYCLIC LAYER SPLIT (looped adapter, a stage boundary inside the recurrent core): the window visits the
+    /// physical stages in the order of `hops` (shared by every stage; each entry is a stage's verifier and its
+    /// visit), one captured graph per visit and window size.  This stage runs `visits` (from
+    /// build_loop_itinerary, owner == this stage) and writes visit j's residual to `hand_out[j]` (null on the
+    /// final visit); every visit but the first reads `hand_in`, sized for cyclic_handoff_floats rows.  `run` on
+    /// the first stage runs the whole itinerary; `commit` and the tap gather keep following the physical chain.
+    /// Set before `init`, after set_stage; overlapped hand-offs and pipelined windows are not used with it.
+    struct CycHop {
+        Verifier* ver = nullptr;
+        int visit = 0;
+    };
+    void set_cyclic(std::vector<strata::kernels::LoopVisit> visits, std::vector<float*> hand_out, const float* hand_in,
+                    const std::vector<CycHop>* hops) {
+        cyc_visits_ = std::move(visits);
+        cyc_out_ = std::move(hand_out);
+        hand_in_ = hand_in;
+        cyc_hops_ = hops;
+        cyc_graphs_.assign(cyc_visits_.size(), CycGraphs{});
+        cyc_loaded_ = 0;
+    }
+    bool cyclic() const { return cyc_hops_ != nullptr; }
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
@@ -421,6 +455,7 @@ public:
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
+    uint32_t* h_flag() const { return h_flag_; }
     /// Plan v0.3 P6: split the window into two token groups and pipeline the CPU experts of one with the GPU work
     /// of the other (default on).  Set before the first `run`.
     void set_split(bool on) { split_ = on; }
@@ -457,10 +492,19 @@ public:
     /// STRATA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
     std::string profile_report();
+    void begin_loop_step_timing();
+    void report_loop_step_timing();
     /// STRATA_VERIFY_PROFILE: the same stage split, one line per window size T (bench: with STRATA_SPEC_T_CYCLE). Resets.
     std::string profile_by_t_report();
     /// STRATA_ROUTE_STATS=1: per window size, the routed experts per layer: distinct, and new per row (not in the rows before it). Resets.
     std::string route_stats_report();
+
+    // Solo CUDA DFlash2 diagnostic. Enabling it before init adds readbacks inside the captured verifier graphs.
+    void set_qsa_history_probe(int draft_window) { qsa_history_window_ = draft_window; }
+    bool qsa_history_probe_on() const { return qsa_history_rows_ != nullptr; }
+    void reset_qsa_history_probe();
+    void observe_qsa_history(int64_t pos, int kept, int neural_rows);
+    void report_qsa_history() const;
 
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;
@@ -632,6 +676,24 @@ private:
     bool chain_overlap() const;          ///< this stage hands off through a flag to a next stage that waits on it
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
+    // set_cyclic: this stage's visits, their hand-offs, the shared itinerary, the visit being recorded / run, and
+    // the window graphs of the visits not loaded into exec_ / exec_nr_ (cyc_select swaps them in)
+    struct CycGraphs {
+        cudaGraphExec_t exec[2][strata::kernels::kVerifyLongT + 1] = {};
+        cudaGraphExec_t exec_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool launched[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool launched_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+    };
+    std::vector<strata::kernels::LoopVisit> cyc_visits_;
+    std::vector<float*> cyc_out_;
+    const std::vector<CycHop>* cyc_hops_ = nullptr;
+    std::vector<CycGraphs> cyc_graphs_;
+    int cyc_loaded_ = 0;      ///< the visit whose graphs are in exec_ / exec_nr_
+    int cyc_visit_ = 0;       ///< the visit being recorded / run
+    int cyc_hop_ = 0;         ///< its place in the itinerary (set by the hop before it)
+    bool cyc_entered_ = false;   ///< run() was entered from the previous hop (not from the caller)
+    void cyc_select(int visit);
+    std::vector<strata::kernels::LoopStep> cyc_owner_steps() const;   ///< every step this stage runs in a window
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
     bool staged_ = false;
@@ -646,6 +708,19 @@ private:
     size_t trace_n_ = 0;
     static constexpr int kProfPer = 34;              // stamps per layer (32 left the hc-read second
                                       // half's up-stamp at slot 32 = the next layer's slot 0: D8)
+    static constexpr int kLoopStepMarks = 6;
+    struct LoopStepTime {
+        double gpu_ns[kLoopStepMarks - 1] = {};
+        double kv_resolve_ns = 0;
+        double host_wait_ms = 0, host_pool_ms = 0;
+    };
+    std::vector<strata::kernels::LoopStep> loop_timing_steps_;
+    std::vector<LoopStepTime> loop_step_times_;
+    std::vector<unsigned long long> loop_timing_host_;
+    unsigned long long* loop_timing_dev_ = nullptr;
+    int64_t loop_timing_windows_ = 0;
+    int loop_timing_stride_ = kLoopStepMarks;
+    bool loop_timing_active_ = false;
     bool prof_on_ = false;
     unsigned long long* prof_ = nullptr;              // device: n_layers * kProfPer + 4 stamps
     std::vector<unsigned long long> prof_h_;
@@ -755,8 +830,9 @@ private:
     bool commit_pending_ = false;
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;
-    FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
+    FlagSet flag_sets_[2 * 160 * 2] = {};                         // host-function arguments, one per (step, group)
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
+    static bool fetch_copyback(void* ctx, const uint8_t* const* src, uint8_t* const* dst, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).
     void raise_flag_b_ordered(uint32_t want);
@@ -771,11 +847,16 @@ private:
     std::function<bool(cudaStream_t, std::string&)> pre_launch_;   // set_pre_launch
     int groups_[strata::kernels::kVerifyLongT + 1] = {};
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
+    PeerExperts* peer_ = nullptr;
+    int parity_ = 0;
+    bool peer_autonomous_ = false;
 
     // device
     void* arena_ = nullptr;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *R_m0_ = nullptr;   // Looped adapter residual checkpoints
+    float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // Looped adapter GDN a/b LoRA scratch
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns
@@ -786,6 +867,11 @@ private:
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer
     int32_t* sel_ = nullptr;
+    int32_t* qsa_history_rows_ = nullptr;    // pinned [QSA layer][window row][cap_], read after run()'s normal sync
+    std::vector<int32_t> qsa_history_previous_;
+    QsaHistoryCounts qsa_history_counts_[2] = {};   // DFlash2 and prompt lookup
+    int64_t qsa_history_pos_ = -1;
+    int qsa_history_window_ = 0;
     int32_t* topk_scratch_ = nullptr;   // qsa_block_topk_long's multi-CTA exchange (STRATA_SELECT_LONG=1 only)
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;

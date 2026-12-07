@@ -17,10 +17,10 @@ struct SessionSaveReclaimed {
 template<class Probe>
 SessionSaveReclaimed session_save_reclaim(std::vector<ConversationCheckpoint>& chain,
                                         ConversationCache& cache, const SessionSaveLive& live,
-                                        uint64_t floor, Probe available) {
+                                        uint64_t floor, Probe available, bool borrow_checkpoints = false) {
     SessionSaveReclaimed out;
     const auto* selected = session_deepest_checkpoint(chain);
-    const uint64_t need = session_save_peak_bytes(selected, live);
+    const uint64_t need = session_save_peak_bytes(borrow_checkpoints ? nullptr : selected, live);
     auto room = available();
     auto done = [&] { return !room || need == UINT64_MAX || conversation_memory_admit(room, need, floor); };
     if (done()) return out;

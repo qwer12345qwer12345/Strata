@@ -67,6 +67,16 @@ class Retry(unittest.TestCase):
         self.assertEqual(self.clock.now,30)
         self.assertEqual(self.engine.session_file.call_count,1)
 
+    def test_saveinc_full_fallback_retries_only_unpublished_full_save_admission(self):
+        self.engine.session_file.side_effect=[refused(floor=1536),RESULT]
+        self.assertEqual(self.call(2000,action='saveinc'),RESULT)
+        self.assertEqual(self.engine.session_file.call_args_list,[mock.call('saveinc','same.bin')]*2)
+        for failure in (SessionRefused('memory',str(refused()),published=True),
+                        SessionRefused('memory','not enough RAM to save the session incrementally (355 MiB needed)')):
+            self.engine.session_file=mock.Mock(side_effect=failure)
+            with self.assertRaises(SessionRefused):self.call(2000,action='saveinc')
+            self.assertEqual(self.engine.session_file.call_count,1)
+
     def test_admission_races_are_bounded_and_keep_latest_error(self):
         errors=[refused(355+n) for n in range(4)]
         self.engine.session_file.side_effect=errors
@@ -128,7 +138,7 @@ class Retry(unittest.TestCase):
 
 class AdmissionProc(FakeProc):
     def write(self,text):
-        if not self.sent and text.startswith('SAVE '):
+        if not self.sent and text.startswith(('SAVE ', 'SAVEINC ')):
             self.sent.append(text)
             self.engine.lines.put('SERR memory 0 '+str(refused())+'\n')
             return
@@ -165,6 +175,16 @@ class HTTP(unittest.TestCase):
         self.assertEqual(body,{'error':{'code':503,'message':str(refused()),'type':'server_error','kind':'memory'}})
         self.assertEqual(len(self.engine.proc.sent),1)
         self.assertFalse(Path(self.directory.name,'off.bin').exists())
+
+    def test_automatic_save_refusal_does_not_wait_for_ram(self):
+        path = Path(self.directory.name, 'existing.bin')
+        path.write_bytes(b'previous archive')
+        with mock.patch.object(retry, 'available_mib', side_effect=AssertionError('automatic save must not poll')):
+            status, body = self.post('/slots/0?action=saveinc', {'filename': path.name, 'wait_for_ram': False})
+        self.assertEqual(status, 503, body)
+        self.assertEqual(body['error']['kind'], 'memory')
+        self.assertEqual(self.engine.proc.sent, [f'SAVEINC {path}\n'])
+        self.assertEqual(path.read_bytes(), b'previous archive')
 
     def test_fifo_blocks_restore_while_save_waits_and_releases_afterwards(self):
         waiting=threading.Event(); enough=threading.Event()

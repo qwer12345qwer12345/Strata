@@ -37,6 +37,10 @@ int main() {
     const std::vector<Pair> head = {{1, 1}, {0, 2}, {2, 3}, {0, 0}, {2, 0}, {1, 3}, {0, 1}, {0, 3}};
     for (size_t i = 0; i < head.size() && i < r.size(); ++i)
         check(r[i] == head[i], "resident by heat, then the rest by heat, then the prior, then the index");
+    const auto cost_ranked = strata::core::rank_learned_profile(L, E, resident, heat, prior, {3.0, 1.0, 0.5});
+    check(cost_ranked.size() == r.size() && cost_ranked[0] == Pair(0, 0) && cost_ranked[1] == Pair(1, 1) &&
+          cost_ranked[2] == Pair(2, 3) && cost_ranked[3] == Pair(0, 2), "measured cost and frequency rank across layers");
+    check(cost_ranked[4] == Pair(2, 0) && cost_ranked[5] == Pair(1, 3), "unseen experts keep prior order");
     // no counts at all: the resident ones, then the prior's order
     const std::vector<Pair> r0 = strata::core::rank_learned_profile(L, E, resident, {}, prior);
     check(r0.size() == 12 && r0[0] == Pair(0, 2) && r0[1] == Pair(1, 1) && r0[2] == Pair(2, 0) &&

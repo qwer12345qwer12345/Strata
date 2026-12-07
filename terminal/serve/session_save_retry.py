@@ -33,12 +33,12 @@ def available_mib() -> int | None:
 
 
 def retryable(action, error) -> bool:
-    return (action == 'save' and error.kind == 'memory' and not error.published
+    return (action in ('save','saveinc') and error.kind == 'memory' and not error.published
             and required_mib(error) is not None)
 
 
 def session_file(service, action, path, refused_type):
-    """Called only when --session-save-reclaim is enabled; never changes RESTORE."""
+    """Only unpublished full-save admission (including SAVEINC's full fallback); never RESTORE."""
     engine = service.engine
     process = getattr(engine, 'proc', None)
     try:

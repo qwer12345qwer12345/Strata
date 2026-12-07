@@ -80,6 +80,18 @@ int main() {
         check(!r.bytes && !r.parked && !r.checkpoints && cache.bytes() == bytes, "no eviction without known pressure");
         check(chain.size() == 2 && same(chain[0], before[0]) && same(chain[1], before[1]), "unchanged order/content");
     }
+    {
+        std::vector<ConversationCheckpoint> chain{checkpoint(100), checkpoint(300)};
+        ConversationCache cache(1u << 20, 10);
+        park(cache, 10);
+        const auto* data = chain.back().gdn.data();
+        const auto need = session_save_peak_bytes(nullptr, live);
+        auto freed = session_save_reclaim(chain, cache, live, floor, [&] {
+            return std::optional<uint64_t>(floor + need);
+        }, true);
+        check(!freed.bytes && cache.size() == 1 && chain.size() == 2 && chain.back().gdn.data() == data,
+              "borrowed checkpoints fit at the exact streaming reserve without eviction");
+    }
     // Admit after any individual step; never clear the whole cache when one release suffices.
     for (int sufficient_after = 1; sufficient_after <= 4; ++sufficient_after) {
         std::vector<ConversationCheckpoint> chain{checkpoint(100), checkpoint(300), checkpoint(300)};

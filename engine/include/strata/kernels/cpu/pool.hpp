@@ -293,6 +293,8 @@ public:
         drain = ms_drain_;
         repark = ms_repark_;
     }
+    /// Log a cumulative snapshot at a request boundary when STRATA_DIAG_POOL=1.
+    void log_native_timing(const char* boundary);
 
     /// **A PARKED WORKER SPINS FOR THIS LONG, THEN SLEEPS.**  The park is a `_mm_pause` spin because a layer's
     /// batches are microseconds apart and a wake-up from the OS costs more than that.  But a spin that never ends
@@ -451,10 +453,10 @@ private:
     std::unique_ptr<DepExpert[]> dep_;   // kMaxSplitMulti
     bool dep_on_ = true;                 // STRATA_POOL_DEP, read once in the constructor
     int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1;   // the current batch: experts, gate/up tasks per expert, down tasks per expert
-    void dep_task(int i);
+    void dep_task(int i, int diagnostic_worker);
     // Diagnostic (STRATA_DIAG_POOL=1, a measuring build only): where the time of run_split_multi_native goes.
     struct alignas(64) DiagW {
-        std::atomic<int64_t> busy{0}, wake{0}, tasks{0};
+        std::atomic<int64_t> busy{0}, wake{0}, tasks{0}, dependency_wait{0};
     };
     std::unique_ptr<DiagW[]> dg_w_;          // n_ workers, then the host
     std::atomic<int64_t> dg_pub_ns_{0};      // the current mode-5/6 phase's publish time, read by the workers

@@ -2198,6 +2198,7 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
             v = i;
         }
     if (v == stage_buf_.size()) {
+        if (stage_blob_ == 0) return false;   // no buffer size is known: a zero-byte buffer would be a blob-sized overrun
         // Pinned, where the driver allows: a stage buffer is the source of the cache fill's cudaMemcpyAsync,
         // and a pageable source is staged through the driver's bounce buffer - an extra copy at a fraction of
         // the transfer rate, on the calling thread.  A failure falls back to pageable for this buffer.
@@ -3110,8 +3111,10 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
         fail = "an unbuffered read of the first blob failed or differed from the mapping";
         for (void* d : direct_) close_direct(d);
         direct_.clear();
-        std::lock_guard<std::mutex> lk(stage_mu_);
-        stage_blob_ = 0;
+        if (role_ptr_.empty()) {   // experts.bin: the buffers were the unbuffered reads' (open_direct); the GGUF in place keeps its pool size
+            std::lock_guard<std::mutex> lk(stage_mu_);
+            stage_blob_ = 0;
+        }
     }
     std::string again;
     why = map_view(again) ? fail : fail + "; " + again;
@@ -3132,20 +3135,30 @@ bool FileExpertSource::end_startup_unbuffered(std::string& why) {
     }
     for (void* d : direct_) close_direct(d);
     direct_.clear();
-    {   // the mapped tier hands out the mapping: the startup's stage buffers go
-        std::lock_guard<std::mutex> lk(stage_mu_);
-        stage_buf_.clear();
-        stage_key_.clear();
-        stage_epoch_.clear();
-        stage_used_.clear();
-        stage_busy_.clear();
-        stage_pf_.clear();
-        stage_of_.clear();
-        stage_blob_ = 0;
-    }
+    release_startup_stage();
     file_blob_bytes_.store(startup_blob_bytes_);
     file_us_.store(startup_us_);
     return true;
+}
+
+// The stage-pool step of end_startup_unbuffered.  experts.bin: the mapped tier hands out the mapping, so the startup's stage
+// buffers go.  The GGUF in place (role_ptr_) keeps its pool: blob() assembles every expert the RAM copy lacks into a stage
+// buffer for the rest of the run, and stage_blob_ is the size of a buffer.  Zeroing it here made the next claim_stage
+// allocate a zero-byte buffer that fill_stage then copied a whole blob into (a heap overrun: the 0.1.67 Windows crash
+// after the first window starts).
+void FileExpertSource::release_startup_stage() {
+    if (!role_ptr_.empty()) return;
+    std::lock_guard<std::mutex> lk(stage_mu_);
+    if (!stage_ev_.empty()) (void) cudaDeviceSynchronize();   // the buffers' last copies end before they are freed (#1237), as close()
+    stage_free_events();
+    stage_buf_.clear();
+    stage_key_.clear();
+    stage_epoch_.clear();
+    stage_used_.clear();
+    stage_busy_.clear();
+    stage_pf_.clear();
+    stage_of_.clear();
+    stage_blob_ = 0;
 }
 
 bool FileExpertSource::map_view(std::string& why) {
@@ -4933,6 +4946,37 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
     return true;
 }
 
+bool FileExpertSource::stage_exchanges(const int32_t* layers, const int32_t* ins, const int32_t* outs,
+                                       const int64_t* qs, size_t n) {
+    if (n == 0) return true;
+    if (layers == nullptr || ins == nullptr || outs == nullptr || qs == nullptr) return false;
+    for (size_t i = 0; i < n; ++i) {
+        const int64_t layer = layers[i], in = ins[i], out = outs[i], q = qs[i];
+        if (layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out ||
+            !has_resident(layer, in) || has_resident(layer, out) || exchange_buffer(q, layer) == nullptr) return false;
+        const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
+        const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+        if ((!override_.empty() && override_[i_out] != nullptr)) return false;
+        for (const Exchange& x : staged_)
+            if (x.in == i_in || x.q == q) return false;
+        for (size_t j = 0; j < i; ++j) {
+            const size_t j_in = (size_t) layers[j] * (size_t) n_expert_ + (size_t) ins[j];
+            const size_t j_out = (size_t) layers[j] * (size_t) n_expert_ + (size_t) outs[j];
+            if (q == qs[j] || i_in == j_in || i_out == j_out || i_in == j_out || i_out == j_in) return false;
+        }
+    }
+    if (override_.empty()) override_.assign((size_t) blobs_, nullptr);
+    staged_.reserve(staged_.size() + n);
+    for (size_t i = 0; i < n; ++i) {
+        const size_t i_in = (size_t) layers[i] * (size_t) n_expert_ + (size_t) ins[i];
+        const size_t i_out = (size_t) layers[i] * (size_t) n_expert_ + (size_t) outs[i];
+        const uint64_t bytes = layer_blob_bytes_[(size_t) layers[i]];
+        override_[i_out] = exchange_buffer(qs[i], layers[i]);
+        staged_.push_back({i_in, i_out, qs[i], bytes});
+    }
+    return true;
+}
+
 bool FileExpertSource::soft_commit_exchanges() {
     if (staged_.empty()) return true;
     if (exchange_storage_.active() || !xstage_pinned_ || xstage_ == nullptr || !complement_pinned_ || complement_device_ == nullptr)
@@ -5328,9 +5372,14 @@ bool FileExpertSource::pcie_layer(int64_t layer) const {
 // ================================ THE ADAPTER ================================
 
 bool ExpertDispatch::fetch_can(int64_t layer) const {
-    return fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr && plan->pcie_mode == 2 &&
-           plan->dst2 != nullptr && peer == nullptr && remote_count == 0 && fs == nullptr && pcie_num > 0 &&
-           src != nullptr && src->pcie_layer(layer);
+    if (!(fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr && plan->pcie_mode == 2 &&
+          plan->dst2 != nullptr && peer == nullptr && remote_count == 0 && fs == nullptr && pcie_num > 0 &&
+          src != nullptr && src->pcie_layer(layer))) return false;
+    if (!fetch_resident) return true;
+    const auto* file = dynamic_cast<const FileExpertSource*>(src);
+    return file != nullptr && file->complement_ready() && plan->fetch_copyback != nullptr &&
+           file->exchange_capacity() > (int64_t) fetch_exchanges.size() &&
+           (!file->exchanges_pending() || fetch_exchange_active);
 }
 
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
@@ -5614,6 +5663,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
         // into a slot as they are fetched (ExpertDispatch::fetch_admit)
         const bool fetch_on = m > 0 && d.fetch_can(d.layers);
+        auto* resident_file = d.fetch_resident ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         bool pick[kMaxWindowEntries];
         if (fetch_on) {
@@ -5623,7 +5673,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t e = ids[distinct[q]];   // a tail-skipped miss is not fetched
                 // (an unpinned blob cannot be fetched: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
                 if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    d.src->pinned(d.layers, e))
+                    d.src->pinned(d.layers, e) && (!d.fetch_resident || resident_file->has_resident(d.layers, e)))
                     mq[nm++] = q;
             }
             std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
@@ -5695,7 +5745,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         if (d.fetch_admit > 0 && P.dst2 != nullptr)
             for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging
-        if (fetch_on && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
+        if (fetch_on && fetches > 0 && !d.fetch_resident && (size_t) d.layers < d.fetch_avail.size())
+            d.fetch_avail[(size_t) d.layers] = 1;
         if (fetch_on && fetches > 0) {
             // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert
             // of the layer that the window does not route (its slot is read by nothing until the next window)
@@ -5706,33 +5757,77 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int cq[64], nc = 0;
             for (int q = 0; q < fetches; ++q) {
                 const int32_t e = ids[pcie_i0[q]];
-                if (use[e] >= d.fetch_min && (d.in_flight.empty() || d.in_flight[lb + (size_t) e] == 0)) cq[nc++] = q;
+                if (use[e] >= d.fetch_min && (d.in_flight.empty() || d.in_flight[lb + (size_t) e] == 0) &&
+                    (!d.fetch_resident || resident_file->has_resident(d.layers, e))) cq[nc++] = q;
             }
             std::stable_sort(cq, cq + nc, [&](int a, int b) { return use[ids[pcie_i0[a]]] > use[ids[pcie_i0[b]]]; });
             int32_t vic[64];
             int nv = 0;
             for (int32_t e = 0; e < (int32_t) d.n_expert && nc > 0; ++e) {
                 if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0 ||
-                    (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0)) continue;
+                    (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0) ||
+                    (d.fetch_resident && resident_file->has_resident(d.layers, e))) continue;
                 if (nv < nc) vic[nv++] = e;
                 else if (use[e] < use[vic[nv - 1]]) vic[nv - 1] = e;
                 else continue;
                 for (int j = nv - 1; j > 0 && use[vic[j]] < use[vic[j - 1]]; --j) std::swap(vic[j], vic[j - 1]);
             }
-            for (int j = 0; j < nc && j < nv; ++j) {
+            struct Admission { int pcie_q; int32_t in, out, slot; int64_t exchange_q; };
+            Admission admitted[64];
+            int na = 0;
+            const int64_t exchange_cap = d.fetch_resident ? resident_file->exchange_capacity() : 64;
+            const int64_t exchange_used = (int64_t) d.fetch_exchanges.size();
+            const int64_t exchange_room = std::max<int64_t>(0, exchange_cap - exchange_used);
+            for (int j = 0; j < nc && j < nv && na < 64 && (!d.fetch_resident || na < exchange_room); ++j) {
                 const int q = cq[j];
                 const int32_t e = ids[pcie_i0[q]], v = vic[j];
                 if (use[e] < use[v] + d.fetch_margin) break;
                 const int32_t slot = d.res_mut[lb + (size_t) v];
-                P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
-                                                                                   : (size_t) slot * (size_t) d.cache_blob));
-                d.res_mut[lb + (size_t) v] = -1;   // kNotResident
-                d.res_mut[lb + (size_t) e] = slot;
+                if (slot < 0) continue;
+                admitted[na] = {q, e, v, slot, exchange_used + na};
+                if (d.fetch_resident && resident_file->exchange_buffer(admitted[na].exchange_q, d.layers) == nullptr)
+                    continue;
+                ++na;
+            }
+            if (d.fetch_resident && na > 0) {
+                const uint8_t* copy_src[64];
+                uint8_t* copy_dst[64];
+                int32_t copy_layers[64], copy_in[64], copy_out[64];
+                int64_t copy_q[64];
+                for (int j = 0; j < na; ++j) {
+                    const Admission& a = admitted[j];
+                    copy_src[j] = d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[a.slot]
+                                                                    : (size_t) a.slot * (size_t) d.cache_blob);
+                    copy_dst[j] = resident_file->exchange_buffer(a.exchange_q, d.layers);
+                    copy_layers[j] = (int32_t) d.layers;
+                    copy_in[j] = a.in;
+                    copy_out[j] = a.out;
+                    copy_q[j] = a.exchange_q;
+                }
+                if (P.fetch_copyback == nullptr || !P.fetch_copyback(P.ctx, copy_src, copy_dst, na, (size_t) bb)) {
+                    std::fprintf(stderr, "strata: resident ADAPT_FETCH could not preserve evicted experts; using the PCIe staging path\n");
+                    na = 0;
+                } else if (!resident_file->stage_exchanges(copy_layers, copy_in, copy_out, copy_q, (size_t) na)) {
+                    std::fprintf(stderr, "strata: resident ADAPT_FETCH ownership changed before staging; using the PCIe staging path\n");
+                    na = 0;
+                } else {
+                    d.fetch_exchange_active = true;
+                    for (int j = 0; j < na; ++j)
+                        d.fetch_exchanges.push_back({copy_layers[j], copy_in[j], copy_out[j], admitted[j].slot, copy_q[j]});
+                }
+            }
+            for (int j = 0; j < na; ++j) {
+                const Admission& a = admitted[j];
+                const size_t dst = lb + (size_t) a.in, src = lb + (size_t) a.out;
+                P.dst2[a.pcie_q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[a.slot]
+                                                                                          : (size_t) a.slot * (size_t) d.cache_blob));
+                d.res_mut[src] = -1;   // kNotResident; the RAM ownership exchange commits after the graph finishes
+                d.res_mut[dst] = a.slot;
                 ++d.fetch_admitted;
                 d.res_dirty = true;
-                d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));
-                d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
-                if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) (lb + (size_t) e), slot);
+                d.res_dirty_idx.push_back((int32_t) src);
+                d.res_dirty_idx.push_back((int32_t) dst);
+                if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) dst, a.slot);
             }
             for (int64_t i = 0; i < n; ++i)
                 if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 0;
@@ -5761,17 +5856,37 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
     }
+    static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN /
+    // STRATA_VERIFY_DEVICE_HITS's copy_or_zero_from_mapped copies every row, so there the host still zeroes them
+    static const bool device_plan = [] {
+        const char* p = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
+        const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
+        return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
+    }();
+    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
+    bool any_cpu = false;
+    bool any_tail = false;
+    for (int64_t i = 0; i < n; ++i) {
+        if (kind[i] == -1) any_cpu = true;        // -2: skipped (STRATA_ROUTE_TAIL_SKIP), host zeroes row below
+        else if (kind[i] == -2) any_tail = true;
+    }
+    const bool can_peer_signal = (!any_cpu && !any_tail && gpu_zeroes_hits && d.remote_count == 0 && d.plan != nullptr && d.plan->want_flag > 0);
+    const uint32_t peer_want = can_peer_signal ? d.plan->want_flag : 0;
     if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
         float* peer_out = (d.plan != nullptr && d.peer->p2p() && d.plan->hit_out_dev != nullptr && d.peer->direct_mode())
                               ? d.plan->hit_out_dev
                               : out;
-        if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, peer_out)) {
+        if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, peer_out, peer_want)) {
             std::fprintf(stderr, "strata: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
             d.failed = true;
             d.fail = "the peer GPU's experts could not be launched";
             d.fail_layer = d.layers;
             return;
+        }
+        if (d.plan != nullptr && d.peer->signaled_target_flag()) {
+            d.plan->peer_signals_flag = true;
         }
     }
     if (d.remote_count > 0) {
@@ -5783,18 +5898,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
     }
-    static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
-    // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN /
-    // STRATA_VERIFY_DEVICE_HITS's copy_or_zero_from_mapped copies every row, so there the host still zeroes them
-    static const bool device_plan = [] {
-        const char* p = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
-        const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
-        return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
-    }();
-    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
-    bool any_cpu = false;
-    for (int64_t i = 0; i < n; ++i)
-        if (kind[i] == -1) { any_cpu = true; break; }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work
     if (d.dres_check != nullptr && any_cpu) {   // STRATA_ADAPT_CHECKRES
         bool published = false;
         for (int64_t i = 0; i < n && !published; ++i)

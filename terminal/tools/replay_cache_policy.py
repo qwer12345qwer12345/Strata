@@ -55,13 +55,13 @@ class Policy:
         self.mode, self.mingain, self.posw = mode, mingain, posw
 
 
-def adapt_round(res, usage, pol):
+def adapt_round(res, usage, pol, pinned=None):
     sw = []
     for l in range(NL):
         u = usage[l]
         r = res[l]
         cand = np.flatnonzero(~r & (u >= pol.mincand))
-        vict = np.flatnonzero(r)
+        vict = np.flatnonzero(r if pinned is None else r & ~pinned[l])
         if len(cand) == 0 or len(vict) == 0:
             continue
         cand = cand[np.argsort(-u[cand], kind="stable")]

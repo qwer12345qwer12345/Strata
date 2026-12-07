@@ -236,6 +236,38 @@ int main() {
     std::string err;
     check(!SpillNamespace().open(root / "notes.txt" / "sub", err) && !err.empty(), "a root that cannot be a folder is refused with a reason");
 
+    // The test also runs with V3 enabled: long-lived archives keep generations, while spill entries rotate as files.
+    if (const char* v3 = std::getenv("STRATA_SESSION_V3"); v3 && *v3 == '1') {
+        const SessionFileIdentity id{71, 72};
+        const fs::path archive = root / "durable.bin";
+        SavedConversation img;
+        img.live.ids = {1, 2};
+        img.live.gdn.assign(1 << 20, 0x45);
+        size_t written = 0;
+        check(session_file_write(archive.string(), img, id, written, err) && fs::is_regular_file(archive / "manifest"),
+              "V3: the durable archive is still written as a directory");
+        ConversationSpill spill;
+        check(spill.open(root, 3 << 20, err), "V3: open temporary spill");
+        uint64_t serial = 0;
+        if (spill.put(img, id, err, &serial)) {
+            const auto old = spill.find(serial)->file;
+            check(fs::is_regular_file(old), "V3: new spill entry is a single file");
+            // Emulate a legacy V3 entry still tracked in the tier; consume it and check real disk removal.
+            fs::remove_all(old);
+            check(session_file_write(old.string(), img, id, written, err) && fs::is_directory(old),
+                  "V3: stage a legacy directory entry");
+            SavedConversation back;
+            check(spill.take_serial(serial, id, {}, back, err) && back.live.ids == img.live.ids &&
+                  !fs::exists(old) && spill.bytes() == 0, "V3: reading a legacy spill removes the actual directory");
+        } else check(false, "V3: write spill entry");
+        spill.close();
+        check(spill.open(root, 3 << 20, err, nullptr, nullptr, nullptr, UINT64_MAX),
+              "V3: open with an unavailable disk reserve");
+        check(!spill.put(img, id, err) && spill.size() == 0 && spill.bytes() == 0,
+              "V3: spill writes respect the current disk floor");
+        check(fs::is_regular_file(archive / "manifest"), "V3: spill cleanup leaves the durable archive intact");
+    }
+
     // the entries: written as session files, the oldest go first, matched like the RAM cache, read back exactly
     {
         auto img = [](std::vector<int32_t> ids, uint8_t fill, std::vector<int32_t> ckpt = {}) {
@@ -268,8 +300,18 @@ int main() {
         check(sp.put(img({20, 21, 22, 23}, 5, {20, 21}), id, err), "an entry with a checkpoint");
         auto mc = sp.best(std::vector<int32_t>{20, 21, 99}, {}, true);
         check(mc.tokens == 2 && !mc.live, "a prompt that shares only the checkpoint finds it");
-        // another model's identity: refused, the entry goes, out unchanged
         SavedConversation keep = img({1}, 1);
+        const auto charge = sp.bytes();
+        SessionReadLimits limits;
+        limits.admit = [](uint64_t, std::string& why) {
+            why = "test RAM refusal";
+            return false;
+        };
+        SessionStatus status;
+        check(!sp.take_serial(mc.serial, id, limits, keep, err, &status) && status.error == SessionError::memory &&
+              sp.find(mc.serial) && sp.bytes() == charge && keep.live.ids == std::vector<int32_t>({1}),
+              "temporary RAM refusal retains the SSD entry, charge and caller state");
+        // Another model's identity is permanent for this tier: remove the entry.
         check(!sp.take(mc.index, SessionFileIdentity{11, 23}, {}, keep, err) && keep.live.ids == std::vector<int32_t>({1}), "another identity: refused");
         check(sp.size() == 1, "the refused entry is gone");
         // a cut file: refused by the bounded read

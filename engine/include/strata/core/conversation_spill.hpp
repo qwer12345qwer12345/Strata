@@ -264,8 +264,8 @@ private:
 /// The SSD tier's entries: parked conversations written as session files into this process's namespace, oldest first.
 /// What stays in RAM per entry is only what matching needs: the token ids and picture keys of its live state and of each
 /// checkpoint (no running state, no K/V).  put() deletes the oldest entries when the budget needs the room, and never
-/// leaves a partial file behind; take() reads an entry back under the caller's read limits and removes it either way (a
-/// file that does not read back is not tried again).
+/// leaves a partial file behind. A take consumes a temporary entry on success.
+/// Memory and I/O refusals leave it available for a later request.
 /// Thread-safe (P2 step 2c: a background writer puts while the serve loop matches and takes): the entry list and the budget are
 /// under one lock, a file is written and read outside it, and an entry is reached by its serial (an index can shift when the
 /// writer drops the oldest).  An entry is listed only once its file is complete.
@@ -279,6 +279,7 @@ public:
         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
         ConversationCheckpoint live;                     // ids and images only
         std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
+        bool reading = false;
     };
 
     /// `persist`: the tier lives in the stable folder of persist->model and keeps its entries across restarts: those of the files
@@ -286,10 +287,11 @@ public:
     /// that folder is deleted.  The folders of other fingerprints go.  Reads leave the entries in place; a per-process folder
     /// (persist null, or the stable one held by another engine) behaves as before.
     bool open(const std::filesystem::path& root, uint64_t cap, std::string& error, size_t* cleaned = nullptr,
-              const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr) {
+              const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr, uint64_t min_free_bytes = 0) {
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
         budget_ = SpillBudget{cap, 0, 0};
+        min_free_bytes_ = min_free_bytes;
         tick_ = 0;
         next_serial_ = 1;
         if (adopted) *adopted = 0;
@@ -319,28 +321,31 @@ public:
     /// lock, under a budget reserved for it.
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
-        uint64_t serial = 0;
+        uint64_t serial = 0, min_free_bytes = 0;
         std::filesystem::path f;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
             while (!budget_.reserve(need)) {
-                if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
-                size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
+                size_t victim = SIZE_MAX;
                 for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
-                    if (superseded_by(entries_[i], image)) victim = i;
-                drop_locked(victim != SIZE_MAX ? victim : lru_locked());
+                    if (!entries_[i].reading && superseded_by(entries_[i], image)) victim = i;
+                if (victim == SIZE_MAX) victim = lru_locked();
+                if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
+                drop_locked(victim);
             }
             serial = next_serial_++;
             f = ns_.file_for(serial);
+            min_free_bytes = min_free_bytes_;
         }
         size_t written = 0;
-        const bool ok = session_file_write(f.string(), image, id, written, error);
-        if (!ok) {
-            std::error_code ec;
-            std::filesystem::remove(f, ec);
-        }
+        // Spill entries are immutable one-shot snapshots. Only the separate L2 archive needs V3 generations.
+        SessionWriteOptions options;
+        options.use_v3 = false;
+        options.min_free_bytes = min_free_bytes;
+        const bool ok = session_file_write(f.string(), image, id, written, error, options);
+        const bool orphan = !ok && !remove_payload(f);
         Entry e;
         if (ok) {
             e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
@@ -348,11 +353,10 @@ public:
             for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
         }
         std::lock_guard<std::mutex> lk(mu_);
-        budget_.finish(need, ok ? written : 0);
+        const uint64_t charge = ok ? written : (orphan ? std::max<uint64_t>(need, written) : 0);
+        budget_.finish(need, charge);
         if (ok && ns_.persistent() && !meta_write(f, e, id)) {
-            std::error_code ec;
-            std::filesystem::remove(f, ec);
-            budget_.drop(written);
+            if (remove_payload(f)) budget_.drop(written);
             error = "the entry's index file could not be written";
             return false;
         }
@@ -360,9 +364,13 @@ public:
         e.used = ++tick_;
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image)) drop_locked(i);
+            if (!entries_[i].reading && superseded_by(entries_[i], image)) drop_locked(i);
         entries_.push_back(std::move(e));
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (a file larger than its estimate)
+        while (budget_.over() && entries_.size() > 1) {
+            const auto victim = lru_locked();
+            if (victim == SIZE_MAX) break;
+            drop_locked(victim);
+        }
         if (serial_out) *serial_out = serial;
         return true;
     }
@@ -375,7 +383,7 @@ public:
         ConversationCache::Match m;
         for (size_t i = entries_.size(); i-- > 0;) {
             const Entry& e = entries_[i];
-            if (e.cvec != cvec) continue;
+            if (e.reading || e.cvec != cvec) continue;
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
                 const int64_t n = conversation_prefix(c, prompt, images);
                 if (n > m.tokens) m = {i, n, live, e.serial};
@@ -386,35 +394,50 @@ public:
         return m;
     }
 
-    /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
-    /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
+    /// Reserve the entry while reading outside the lock. A temporary
+    /// failure leaves both the file and its disk charge in the tier.
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
-                     std::string& error) {
+                     std::string& error, SessionStatus* status = nullptr) {
+        SessionStatus st;
         std::filesystem::path f;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
-            if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
+            if (i == SIZE_MAX || entries_[i].reading) {
+                error = "no available SSD entry";
+                st.error = SessionError::io;
+                if (status) *status = st;
+                return false;
+            }
             f = entries_[i].file;
-            if (ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
-                entries_[i].used = ++tick_;
-                std::error_code ec;
-                std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
-            } else {
-                budget_.drop(entries_[i].bytes);
-                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+            entries_[i].reading = true;
+        }
+        bool ok = false;
+        SavedConversation image;
+        try {
+            size_t read = 0;
+            ok = session_file_read(f.string(), id, image, read, error, limits, &st);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t i = index_locked(serial);
+            if (i != SIZE_MAX) entries_[i].reading = false;
+            throw;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t i = index_locked(serial);
+            if (i != SIZE_MAX) {
+                entries_[i].reading = false;
+                if (ok && ns_.persistent()) {
+                    entries_[i].used = ++tick_;
+                    std::error_code ec;
+                    std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
+                } else if (ok || st.error == SessionError::invalid) {
+                    drop_locked(i);
+                }
             }
         }
-        const bool keep = persistent_now();
-        SavedConversation image;
-        size_t read = 0;
-        const bool ok = session_file_read(f.string(), id, image, read, error, limits);
-        if (!keep) {
-            std::error_code ec;
-            std::filesystem::remove(f, ec);
-        } else if (!ok) {
-            drop_serial(serial);   // (a file that does not read back is not tried again)
-        }
+        if (status) *status = st;
         if (ok) out = std::move(image);
         return ok;
     }
@@ -428,12 +451,12 @@ public:
         return take_serial(serial, id, limits, out, error);
     }
 
-    void drop(size_t i) { std::lock_guard<std::mutex> lk(mu_); drop_locked(i); }
+    void drop(size_t i) { std::lock_guard<std::mutex> lk(mu_); if (i < entries_.size() && !entries_[i].reading) drop_locked(i); }
     /// Drops entry `serial` and its file; false when it was not listed.
     bool drop_serial(uint64_t serial) {
         std::lock_guard<std::mutex> lk(mu_);
         const size_t i = index_locked(serial);
-        if (i == SIZE_MAX) return false;
+        if (i == SIZE_MAX || entries_[i].reading) return false;
         drop_locked(i);
         return true;
     }
@@ -448,15 +471,16 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+            if (!entries_[i].reading && superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
         return out;
     }
     /// Drops every entry and keeps the tier open (#879: after non-finite logits no parked conversation is kept).  Returns how many.
     size_t clear() {
         std::lock_guard<std::mutex> lk(mu_);
         const size_t n = entries_.size();
-        while (!entries_.empty()) drop_locked(entries_.size() - 1);
-        return n;
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (!entries_[i].reading) drop_locked(i);
+        return n - entries_.size();
     }
     void close() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -472,12 +496,11 @@ private:
             if (entries_[i].serial == serial) return i;
         return SIZE_MAX;
     }
-    bool persistent_now() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
     size_t lru_locked() const {
-        size_t b = 0;
-        for (size_t i = 1; i < entries_.size(); ++i)
-            if (entries_[i].used < entries_[b].used) b = i;
+        size_t b = SIZE_MAX;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!entries_[i].reading && (b == SIZE_MAX || entries_[i].used < entries_[b].used)) b = i;
         return b;
     }
     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
@@ -607,11 +630,18 @@ private:
         while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (the cap is now smaller than what was kept)
         return entries_.size();
     }
+    // Paths are entries inside our locked spill namespace. Old V3 entries can be nonempty directories.
+    static bool remove_payload(const std::filesystem::path& f) {
+        std::error_code ec;
+        std::filesystem::remove_all(f, ec);
+        if (ec) std::fprintf(stderr, "strata: could not remove SSD spill %s (%s); its space remains charged\n",
+                             f.string().c_str(), ec.message().c_str());
+        return !ec;
+    }
     void drop_locked(size_t i) {
         std::error_code ec;
         std::filesystem::remove(meta_path(entries_.at(i).file), ec);
-        std::filesystem::remove(entries_.at(i).file, ec);
-        budget_.drop(entries_[i].bytes);
+        if (remove_payload(entries_[i].file)) budget_.drop(entries_[i].bytes);
         entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
     }
     static ConversationCheckpoint stub(const ConversationCheckpoint& c) {
@@ -624,7 +654,7 @@ private:
     SpillNamespace ns_;
     SpillBudget budget_;
     std::vector<Entry> entries_;
-    uint64_t next_serial_ = 1, tick_ = 0;
+    uint64_t next_serial_ = 1, tick_ = 0, min_free_bytes_ = 0;
 };
 
 /// The best prefix a parked image gives `prompt`, by the RAM cache's rule (its live state or a checkpoint, same pictures, same

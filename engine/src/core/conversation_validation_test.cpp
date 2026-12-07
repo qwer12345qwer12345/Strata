@@ -140,6 +140,13 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     reject([](auto& s){s.live.gdn.pop_back();}, "bad live recurrence rejected");
     reject([](auto& s){s.checkpoints.back().gdn.pop_back();}, "bad retained checkpoint rejected");
     reject([](auto& s){s.checkpoints.back().ids[0] = 99;}, "foreign checkpoint prefix rejected");
+    auto alternate = image;
+    alternate.checkpoints[0].ids.back() = 99;
+    check(conversation_snapshot_validate(alternate, ss, g, &draft.st, error, true),
+          "parked restore accepts an alternate checkpoint with valid payload");
+    alternate.checkpoints[0].stage_parts.emplace_back();
+    check(!conversation_snapshot_validate(alternate, ss, g, &draft.st, error, true),
+          "parked restore still rejects stage parts in a single-stage checkpoint");
     reject([](auto& s){s.checkpoints.back().imgs[0].hash++;}, "foreign checkpoint image rejected");
     reject([](auto& s){s.live.imgs[0].start = -1;}, "negative image position rejected");
     reject([](auto& s){s.live.ids[0] = -1;}, "negative live token rejected");

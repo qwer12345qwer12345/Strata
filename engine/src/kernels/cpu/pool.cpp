@@ -12,8 +12,15 @@
 #include <cmath>
 #include <chrono>
 #include "strata/platform/cpu_relax.hpp"
-#if defined(_MSC_VER)
-#include <intrin.h>   // __cpuidex, __rdtsc (STRATA_POOL_UMWAIT)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
+#include <intrin.h>
+#define STRATA_POOL_WAITPKG 1
+#define STRATA_POOL_WAITPKG_TARGET
+#elif defined(__linux__) && defined(__x86_64__) && __has_include(<waitpkgintrin.h>)
+#include <cpuid.h>
+#include <immintrin.h>
+#define STRATA_POOL_WAITPKG 1
+#define STRATA_POOL_WAITPKG_TARGET __attribute__((target("waitpkg")))
 #endif
 
 #include <cstdio>
@@ -37,27 +44,33 @@
 namespace strata::kernels::cpu {
 
 namespace {
+#if defined(STRATA_POOL_WAITPKG)
+bool cpu_has_waitpkg() {
+#if defined(_MSC_VER)
+    int regs[4] = {};
+    __cpuidex(regs, 7, 0);
+    return (regs[2] & (1 << 5)) != 0;
+#else
+    unsigned eax, ebx, ecx, edx;
+    return __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ecx & (1u << 5)) != 0;
+#endif
+}
+
 // STRATA_POOL_UMWAIT=<TSC cycles> (experimental, x86 WAITPKG only): a parked worker waits with UMONITOR/UMWAIT on the
 // epoch's cache line instead of spinning on _mm_pause.  It wakes when the host publishes (a write to that line) or
-// after the cycles, in the light C0.1 state; on a laptop the CPU then gives back the power the spin took, which the
-// GPU's share of the budget gets.  0 or unset (or no WAITPKG): the spin, unchanged.  STRATA_POOL_UMWAIT_C02=1: the
-// deeper C0.2 state (slower wake).  MSVC x64 only for now (the intrinsics need no target flag there); other builds spin.
+// after the cycles, in the light C0.1 state.  0 or unset (or no WAITPKG) keeps the pause loop.
+// STRATA_POOL_UMWAIT_C02=1 selects the deeper C0.2 state (slower wake).
 uint64_t umwait_cycles() {
     static const uint64_t c = [] {
         const char* e = std::getenv("STRATA_POOL_UMWAIT");
-        if (e == nullptr || std::atoll(e) <= 0) return (uint64_t) 0;
-#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
-        int r[4] = {0, 0, 0, 0};
-        __cpuidex(r, 7, 0);
-        if (((r[2] >> 5) & 1) == 0) {
+        const long long cycles = e != nullptr ? std::atoll(e) : 0;
+        if (cycles <= 0) return (uint64_t) 0;
+        if (!cpu_has_waitpkg()) {
             std::fprintf(stderr, "strata: STRATA_POOL_UMWAIT: this CPU has no WAITPKG, the workers spin\n");
             return (uint64_t) 0;
         }
-        std::fprintf(stderr, "strata: STRATA_POOL_UMWAIT: parked workers wait with UMWAIT (%lld cycles)\n", std::atoll(e));
-        return (uint64_t) std::atoll(e);
-#else
-        return (uint64_t) 0;
-#endif
+        std::fprintf(stderr, "strata: STRATA_POOL_UMWAIT: parked workers wait with UMWAIT (%lld cycles)\n", cycles);
+        return (uint64_t) cycles;
     }();
     return c;
 }
@@ -71,6 +84,17 @@ uint64_t umwait_escalate() {
     static const uint64_t c = [] { const char* e = std::getenv("STRATA_POOL_UMWAIT_ESC"); return e ? (uint64_t) (std::max)(0LL, std::atoll(e)) : (uint64_t) 0; }();
     return c;
 }
+
+STRATA_POOL_WAITPKG_TARGET
+void wait_on_epoch(std::atomic<uint32_t>& epoch, uint32_t seen, uint64_t cycles, uint64_t deep_after, uint64_t parked_tsc) {
+    _umonitor(&epoch);
+    // Check after arming the monitor so a publish between the first check and UMONITOR is observed.
+    if (epoch.load(std::memory_order_acquire) != seen) return;
+    const uint64_t now = __rdtsc();
+    const unsigned state = deep_after != 0 ? (now - parked_tsc < deep_after ? 1u : 0u) : umwait_state();
+    (void) _umwait(state, now + cycles);
+}
+#endif
 
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
@@ -1014,22 +1038,29 @@ std::string ExpertPool::placement_line() const {
 }
 
 void ExpertPool::diag_pool_print(const char* why) {
-    int64_t busy = 0, wake = 0, tasks = 0;
+    int64_t busy = 0, wake = 0, tasks = 0, dependency_wait = 0;
     for (int i = 0; i < n_; ++i) {
         busy += dg_w_[(size_t) i].busy.load(std::memory_order_relaxed);
         wake += dg_w_[(size_t) i].wake.load(std::memory_order_relaxed);
         tasks += dg_w_[(size_t) i].tasks.load(std::memory_order_relaxed);
+        dependency_wait += dg_w_[(size_t) i].dependency_wait.load(std::memory_order_relaxed);
     }
     const int64_t hbusy = dg_w_[(size_t) n_].busy.load(std::memory_order_relaxed);
     const int64_t htasks = dg_w_[(size_t) n_].tasks.load(std::memory_order_relaxed);
+    const int64_t host_wait = dg_w_[(size_t) n_].dependency_wait.load(std::memory_order_relaxed);
     std::fprintf(stderr,
                  "strata diag-pool (%s): calls %lld batches %lld phases %lld experts %lld entries %lld workers %d host_works %d "
                  "numa_slices %d run_ms %.3f wp_before_ms %.3f phase_ms %.3f wp_after_ms %.3f quant_ms %.3f "
-                 "worker_busy_ms %.3f worker_wake_ms %.3f worker_tasks %lld host_busy_ms %.3f host_tasks %lld\n",
+                 "worker_busy_ms %.3f worker_wake_ms %.3f worker_tasks %lld host_busy_ms %.3f host_tasks %lld "
+                 "worker_dep_wait_ms %.3f host_dep_wait_ms %.3f\n",
                  why, (long long) dg_calls_, (long long) dg_batches_, (long long) dg_phases_, (long long) dg_experts_,
                  (long long) dg_entries_, n_, host_works_ ? 1 : 0, numa_n_, dg_run_ns_ / 1e6, dg_wp_before_ns_ / 1e6,
                  dg_phase_ns_ / 1e6, dg_wp_after_ns_ / 1e6, dg_quant_ns_ / 1e6, busy / 1e6, wake / 1e6, (long long) tasks,
-                 hbusy / 1e6, (long long) htasks);
+                 hbusy / 1e6, (long long) htasks, dependency_wait / 1e6, host_wait / 1e6);
+}
+
+void ExpertPool::log_native_timing(const char* boundary) {
+    if (diag_pool_on() && dg_w_) diag_pool_print(boundary);
 }
 
 ExpertPool::~ExpertPool() {
@@ -1080,20 +1111,16 @@ void ExpertPool::worker(int id) {
         // every 1024 pauses, so the spin itself is unchanged.
         const auto parked_at = std::chrono::steady_clock::now();
         uint32_t spins = 0;
+#if defined(STRATA_POOL_WAITPKG)
         const uint64_t um = umwait_cycles();
-#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
-        const uint64_t um_esc = umwait_escalate();
-        const uint64_t um_t0 = um != 0 && um_esc != 0 ? __rdtsc() : 0;
+        const uint64_t um_esc = um != 0 ? umwait_escalate() : 0;
+        const uint64_t um_t0 = um_esc != 0 ? __rdtsc() : 0;
 #endif
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
-#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
+#if defined(STRATA_POOL_WAITPKG)
             if (um != 0) {   // STRATA_POOL_UMWAIT: wake on the publish's write to epoch_, or after `um` cycles
-                _umonitor((void*) &epoch_);
-                if (epoch_.load(std::memory_order_acquire) != seen) break;
-                const uint64_t now = __rdtsc();
-                const unsigned st = um_esc != 0 ? (now - um_t0 < um_esc ? 1u : 0u) : umwait_state();
-                _umwait(st, now + um);
+                wait_on_epoch(epoch_, seen, um, um_esc, um_t0);
                 if ((++spins & 15u) != 0) continue;   // each wait is ~um cycles: look at the clock more often
             } else
 #endif
@@ -1114,7 +1141,7 @@ void ExpertPool::worker(int id) {
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
         seen = epoch_.load(std::memory_order_acquire);
-        if (diag_pool_on() && mode_ >= 5)
+        if (diag_pool_on() && mode_ >= 5 && mode_ <= 7)
             dg_w_[(size_t) id].wake.fetch_add(now_ns() - dg_pub_ns_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         parked_of(id).fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
 
@@ -1316,11 +1343,18 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         wstate_[(size_t) id].store(id, std::memory_order_relaxed);
         if (mode_ == 9) prefetch_task(id);
         else {
+            const bool dg = diag_pool_on();
+            const int64_t begin = dg ? now_ns() : 0;
             const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
             const int r0 = (int) ((int64_t) per * id / n_), r1 = (int) ((int64_t) per * (id + 1) / n_);
             const int nb = (int) (mrows_ / per);
             if (r1 > r0)
                 for (int e = 0; e < nb; ++e) native_rows(e, r0, r1);
+            if (dg) {
+                auto& sample = dg_w_[(size_t) id];
+                sample.busy.fetch_add(now_ns() - begin, std::memory_order_relaxed);
+                sample.tasks.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         done_.fetch_add(1, std::memory_order_release);
         return;
@@ -1352,7 +1386,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         } else if (mode_ == 8) {
             range_fn_(range_ctx_, (int) i);
         } else if (mode_ == 7) {
-            dep_task((int) i);   // BW-G: the one-batch layer call (STRATA_POOL_DEP)
+            dep_task((int) i, dg_task ? (id >= 0 ? id : n_) : -1);
         } else if (mode_ >= 5) {
             // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
             // FF / H, or another family's smaller expert)
@@ -1412,7 +1446,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
 }
 
 // BW-G: task i of a mode-7 batch (see DepExpert in pool.hpp): i < nb * k_gu = gate/up rows, then down rows.
-void ExpertPool::dep_task(int i) {
+void ExpertPool::dep_task(int i, int diagnostic_worker) {
     const NativeFmt& f = *nfmt_;
     const int ngu = dep_nb_ * dep_k_gu_;
     if (i < ngu) {
@@ -1433,15 +1467,24 @@ void ExpertPool::dep_task(int i) {
     const int j = i - ngu;
     const int e = j / dep_k_dn_, p = j % dep_k_dn_;
     DepExpert& d = dep_[(size_t) e];
-    while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
+    int64_t wait_ns = 0;
+    if (d.gu_left.load(std::memory_order_acquire) > 0) {
+        // This expert's gate/up tasks were claimed earlier and are still running.
+        const int64_t started = diagnostic_worker >= 0 ? now_ns() : 0;
+        do { strata_cpu_pause(); } while (d.gu_left.load(std::memory_order_acquire) > 0);
+        if (diagnostic_worker >= 0) wait_ns += now_ns() - started;
+    }
     int expect = 0;
     SplitBufMulti& sb = split_multi_[(size_t) e];
     if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
         for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
         d.quant.store(2, std::memory_order_release);
-    } else {
-        while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
+    } else if (d.quant.load(std::memory_order_acquire) != 2) {
+        const int64_t started = diagnostic_worker >= 0 ? now_ns() : 0;
+        do { strata_cpu_pause(); } while (d.quant.load(std::memory_order_acquire) != 2);
+        if (diagnostic_worker >= 0) wait_ns += now_ns() - started;
     }
+    if (wait_ns > 0) dg_w_[(size_t) diagnostic_worker].dependency_wait.fetch_add(wait_ns, std::memory_order_relaxed);
     const int h = (int) f.n_embd;
     const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
