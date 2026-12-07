@@ -172,6 +172,12 @@ bool native_expert_tq2_gpu_bench_launch_down_rows(int rows, int subwarp, int64_t
                                                    const unsigned long long* grp_ptr, const int32_t* grp_start,
                                                    const int32_t* n_groups, const int32_t* ent_dst, const void* hq,
                                                    const NativeExpertLayout& L, float* out, void* stream) noexcept;
+/// Benchmark-only direct launch of the audited baseline TQ2_T Down kernel (R=1, Subwarp=8).
+bool native_expert_tq2_gpu_bench_launch_down_baseline(int64_t grid_groups,
+                                                       const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                                       const int32_t* n_groups, const int32_t* ent_dst, const void* hq,
+                                                       const NativeExpertLayout& L, float* out, void* stream) noexcept;
+
 
 
 /// APR (prism.hadamard): y = H_block (signs * x) per block of `block` values of each of `rows` rows of `width`

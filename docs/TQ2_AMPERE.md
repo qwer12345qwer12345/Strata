@@ -123,9 +123,11 @@ environment switch continues to expose R=2/4); R=2/4 are the production opt-ins:
 | 4 | 16 | 64 | 40 | 6,976 B |
 | 4 | 32 | 32 | 80 | 6,976 B |
 
-All Down variants process entries in chunks of up to four. The benchmark
-asserts that device-side counters report exactly nt paired GU entries for
-nt<=6, nt GU fallback entries for nt=8, and nt Down entries per graph replay.
+All Down variants process entries in chunks of up to four. The benchmark first
+captures phase-1 SwiGLU to materialize the exact q8_1 Down input, then times
+the audited baseline Down kernel and each tuned Down kernel in separate graphs.
+It asserts exactly nt paired GU entries for nt<=6, nt GU fallback entries for
+nt=8, and nt Down entries per graph replay.
 
 ## Resource interpretation
 
