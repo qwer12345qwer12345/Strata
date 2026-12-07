@@ -22,6 +22,7 @@
 #pragma once
 
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/p2_route_runtime.hpp"
 #include "strata/core/inclusive_host.hpp"
 #include "strata/core/fetch_dampener.hpp"
 #include "strata/core/fetch_window_diag.hpp"
@@ -401,6 +402,10 @@ private:
 /// after the ring and published before the CPU starts its own share.  Groups of entries that share a blob; the
 /// blob is a VRAM slot or a pinned host blob read over PCIe.
 struct GpuPlanSink {
+    // P2 serial verifier: borrowed only for the current pool callback; host-only.
+    float* p2_weights = nullptr; // original mapped route, returned in place before CPU completion
+    p2::RuntimeStats* p2_stats = nullptr;
+    bool p2_protect = false;
     int32_t* counts = nullptr;             ///< [0] groups, [1] entries
     int32_t* start = nullptr;              ///< cap + 1
     int32_t* dst = nullptr;                ///< cap: the entry's row of parts (token * k + j)
