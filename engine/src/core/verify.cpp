@@ -4102,6 +4102,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         GpuPlanSink& sink;
         ~FetchWindowGuard() {
             sink.fetch_window_active = sink.fetch_overwrite_safe = false;
+            sink.lookahead_step = sink.lookahead_next_layer = -1;
+            sink.spin_lookahead = false;
             if (sink.fetch_pending_overwrite && !sink.fetch_window_complete) std::abort();
         }
     } fetch_guard{sink_};
@@ -4456,7 +4458,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }();
         // Restrict to the same serial full-window schedule that certifies physical accesses.
         // A later doorbell proves the previous step's fetch_blobs/compute have finished.
-        const bool lookahead_serial = G == 1 && sink_.fetch_window_active && sink_.pcie_mode == 2 &&
+        const bool lookahead_serial = T == 2 && G == 1 && sink_.fetch_window_active && sink_.pcie_mode == 2 &&
             cvis == nullptr && next_ == nullptr && lb_ == 0 && le_ == g.n_layers &&
             !batch_rec_ && !device_plan_ && !device_hits_active() && !ar_on() &&
             !peer_autonomous_ && !mk_in_graph_;
@@ -4796,6 +4798,8 @@ void Verifier::set_plan_slot(int grp) {
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.fetch_overwrite_safe = false; // only Verifier::run can arm a certified final visit
+    sink_.lookahead_step = sink_.lookahead_next_layer = -1;
+    sink_.spin_lookahead = false;
     sink_.device_hits_only = !last_batch_ && device_hits_active();
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;

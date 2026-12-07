@@ -5840,15 +5840,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 }
             ++groups;
         }
-        if (asymmetric && std::getenv("STRATA_PCIE_NT_STATS") &&
-            std::atoi(std::getenv("STRATA_PCIE_NT_STATS")) != 0) {
+        static const bool nt_stats = [] {
+            const char* v = std::getenv("STRATA_PCIE_NT_STATS");
+            return v && std::atoi(v) != 0;
+        }();
+        if (asymmetric && nt_stats) {
             std::fprintf(stderr, "pcie_nt cumulative: gpu experts=%llu mean_nt=%.3f singleton_fraction=%.3f cpu experts=%llu mean_nt=%.3f singleton_fraction=%.3f\n",
                          (unsigned long long) d.pcie_nt_gpu.experts, d.pcie_nt_gpu.mean(), d.pcie_nt_gpu.singleton_fraction(),
                          (unsigned long long) d.pcie_nt_cpu.experts, d.pcie_nt_cpu.mean(), d.pcie_nt_cpu.singleton_fraction());
         }
         P.start[groups] = entries;
         const uint64_t bb = lay.blob_bytes(d.layers);
-        auto* inclusive = d.fetch_inclusive ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
+        auto* inclusive = P.lookahead_step >= 0 && d.fetch_inclusive ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
         const bool lookahead = P.lookahead_step >= 0 && inclusive && inclusive->inclusive_host_active() &&
                                !d.fetch_resident && d.fs == nullptr && d.peer == nullptr &&
                                d.remote_count == 0 && tail_rank == 0;

@@ -1,5 +1,6 @@
 #include "strata/core/pcie_nt_policy.hpp"
 #include "strata/core/loop_slot_lifecycle.hpp"
+#include "strata/core/inclusive_host.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -44,11 +45,26 @@ int main() {
     const std::vector<Step> steps{{0,0},{1,0},{2,0},{1,1},{2,1},{3,0}};
     LoopSlotLifecycle life;
     life.begin(steps, 4, 1, true);
+    // Four layers, six experts per layer; expert 5 owns one unused slot per layer.
+    std::array<int32_t,24> map; map.fill(-1);
+    for (int l = 0; l < 4; ++l) map[6*l+5] = l;
+    const auto initial = map;
+    InclusiveSlotUpdates updates;
     for (std::size_t step = 0; step < steps.size(); ++step) {
-        const bool safe = life.safe(step, steps[step].layer);
+        const int l = steps[step].layer;
+        const bool safe = life.safe(step, l);
         check(safe == (step != 1 && step != 2));
-        for (bool p : pick) if (p && safe) check(step != 1 && step != 2);
+        if (safe) {
+            check(pick[3]);
+            check(updates.reserve(map.data(), map.size(), {6*l+3, 6*l+5, l}));
+            check(!updates.reserve(map.data(), map.size(), {6*l+4, 6*l+5, l}));
+        }
+        check(map == initial); // no publication before graph completion
     }
+    std::vector<int32_t> dirty;
+    check(updates.commit(map.data(), map.size(), dirty));
+    check(updates.empty() && dirty.size() == 8);
+    for (int l = 0; l < 4; ++l) check(map[6*l+3] == l && map[6*l+5] == -1);
     life.begin(steps, 4, 2, true); check(!life.safe(3,1));
     PcieNtStats s; s.add(1); s.add(3);
     check(s.experts == 2 && s.mean() == 2.0 && s.singleton_fraction() == 0.5);
