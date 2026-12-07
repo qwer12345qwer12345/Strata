@@ -93,6 +93,12 @@ void tq_rows_scalar(int kb, const int16_t* tab, const uint8_t* w, size_t row_byt
                     float* const* out, int r0, int r1);
 void tq_rows_avx2(int kb, const int16_t* tab, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
                   float* const* out, int r0, int r1);
+/// Opt-in AVX2 + AVX-VNNI TQ2_T cross-matrix dot kernel; false means no
+/// output was written, so use the existing row dispatch. Caller must check
+/// tq_isa_ok(TqIsa::avx2). Does not consult WIDE, PAIR or GU_FUSED flags.
+bool tq_gu_rows_avx2_fused(int kb, const int16_t* table, const uint8_t* gate, const uint8_t* up,
+                          size_t row_bytes, int n, const TqAct* const* a, int nt,
+                          float* const* gp, float* const* upout, int r0, int r1);
 /// The TQP pair layout (types 147-149) on AVX2.  AVX-512 also takes this kernel: the pair layout has no
 /// AVX-512 form yet (no AVX-512 machine has verified one), and the AVX2 path is exact.
 void tq_rows_avx2_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
