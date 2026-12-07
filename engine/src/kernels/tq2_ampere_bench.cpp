@@ -179,8 +179,8 @@ bool run_gu(Case& c, int iters) {
     K::NativeExpertTq2GpuKernelAttributes ba{}, oa{};
     const bool attrs = K::native_expert_tq2_gpu_kernel_attributes(0, 1, 8, &ba) &&
                        K::native_expert_tq2_gpu_kernel_attributes(1, 1, 8, &oa);
-    const bool pass = st.gu_pair_launches == 1 && eg.max_abs <= 1e-6 && eu.max_abs <= 1e-6 &&
-                      eg.relative_rms <= 1e-7 && eu.relative_rms <= 1e-7;
+    const bool pass = st.gu_pair_launches == 1 && eg.max_abs == 0.0 && eu.max_abs == 0.0 &&
+                      eg.relative_rms == 0.0 && eu.relative_rms == 0.0;
     std::printf("GU nt=%d base=%.3fus paired=%.3fus speedup=%.3fx gate(abs=%.9g rms=%.9g) up(abs=%.9g rms=%.9g) pair_entries/run=%.2f fallback/run=%.2f ",
                 c.nt, bt, ot, ot > 0 ? bt / ot : 0.0f, eg.max_abs, eg.relative_rms, eu.max_abs, eu.relative_rms,
                 (unsigned long long) st.gu_pair_launches, (unsigned long long) st.gu_pair_blocks,
@@ -219,7 +219,7 @@ bool run_down(Case& c, int rows, int sw, int iters) {
     const double entries_per_run = (double) st.down_rows_entries / te;
     const bool counts_ok = std::fabs(entries_per_run - c.nt) < 1e-9;
     const bool pass = attrs && st.down_rows_launches == 1 && st.down_rows_fallback_launches == 0 &&
-                      counts_ok && e.max_abs <= 1e-6 && e.relative_rms <= 1e-7;
+                      counts_ok && e.max_abs == 0.0 && e.relative_rms == 0.0;
     std::printf("DOWN nt=%d R=%d SW=%d base=%.3fus tuned=%.3fus speedup=%.3fx abs=%.9g rms=%.9g entries/run=%.2f ",
                 c.nt, rows, sw, bt, tt, tt > 0 ? bt / tt : 0.0f, e.max_abs, e.relative_rms,
                 (double) st.down_rows_entries / te);

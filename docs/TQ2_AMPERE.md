@@ -39,8 +39,8 @@ The dispatch guard requires CUDA SM86, TQ2_T type 144, the 2560/640 shape,
 no nibble/tail/Hadamard layout, and the existing TQ staging controls to permit
 the subwarp path. If a requested switch is invalid or the guard does not pass,
 a diagnostic is emitted and the original launcher remains active. The kernels
-preserve the baseline TQ2_T FP32 addition tree; the test enforces max-abs
-<=1e-6 and relative-RMS <=1e-7.
+preserve the baseline TQ2_T FP32 addition tree; the test requires
+bit-exact output (max-abs = 0 and relative-RMS = 0).
 
 
 ## Static interface audit against production baseline 07382b234
