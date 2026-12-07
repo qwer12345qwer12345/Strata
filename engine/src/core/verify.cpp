@@ -12,6 +12,7 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/spec/adapt_spec.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
@@ -1539,11 +1540,15 @@ void Verifier::cyc_select(int visit) {
     std::memcpy(out.exec_nr, exec_nr_, sizeof exec_nr_);
     std::memcpy(out.launched, launched_, sizeof launched_);
     std::memcpy(out.launched_nr, launched_nr_, sizeof launched_nr_);
+    std::memcpy(out.bitplane, bitplane_graph_, sizeof bitplane_graph_);
+    std::memcpy(out.bitplane_nr, bitplane_graph_nr_, sizeof bitplane_graph_nr_);
     const CycGraphs& in = cyc_graphs_[(size_t) visit];
     std::memcpy(exec_, in.exec, sizeof exec_);
     std::memcpy(exec_nr_, in.exec_nr, sizeof exec_nr_);
     std::memcpy(launched_, in.launched, sizeof launched_);
     std::memcpy(launched_nr_, in.launched_nr, sizeof launched_nr_);
+    std::memcpy(bitplane_graph_, in.bitplane, sizeof bitplane_graph_);
+    std::memcpy(bitplane_graph_nr_, in.bitplane_nr, sizeof bitplane_graph_nr_);
     cyc_loaded_ = visit;
 }
 
@@ -3542,6 +3547,7 @@ bool Verifier::capture(int T, std::string& err) {
     prio_tails_.clear();
 #endif
     std::string rerr;
+    head_bitplane_used_ = false; // a visit without a head must not inherit capture metadata
     const bool ok = record_window(T, cs_, rerr);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
@@ -3674,6 +3680,7 @@ bool Verifier::capture(int T, std::string& err) {
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made) return false;
+    (ar_off_ ? bitplane_graph_nr_[sel_long_][T] : bitplane_graph_[sel_long_][T]) = head_bitplane_used_;
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
     std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,
@@ -4144,6 +4151,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
     if (!capture(T, err) || !capture_commit(err)) return false;
+    // Graph replay does not execute record_window's host-side assignments. Save
+    // this replay's metadata separately from the mutable lazy-materialization flag.
+    fuzzy_last_bitplane_ = ar_off_ ? bitplane_graph_nr_[sel_long_][T] : bitplane_graph_[sel_long_][T];
+    fuzzy_logits_ready_ = false;
+    // An opt-in run may be followed by a sampled request on the same captured
+    // graph. Restore the live flag too so its existing sampling/materialization
+    // path does not inherit a previous fuzzy read's clear. Off: old path unchanged.
+    static const bool fuzzy_replay = strata::spec::spec_env_flag("STRATA_FUZZY_VERIFY");
+    if (fuzzy_replay) head_bitplane_used_ = fuzzy_last_bitplane_;
     const bool chain = chain_overlap();
     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
         const OnDevice on_next(next_->device_);
@@ -6255,6 +6271,36 @@ void Verifier::ensure_full_logits(int T, bool sync) const {
     head_->materialize_logits(head_logits_, T, cs_);
     if (sync) (void) cudaStreamSynchronize(cs_);
     split_logits_materialized_ = true;
+#endif
+}
+
+bool Verifier::copy_fuzzy_logits(int t, float* host) {
+#if defined(STRATA_GPU_METAL)
+    // The Metal port has its own window/head implementation; no fuzzy on it yet.
+    (void) t;
+    (void) host;
+    return false;
+#else
+    Verifier* h = this;
+    if (cyclic()) {
+        if (cyc_hops_->empty()) return false;
+        h = cyc_hops_->back().ver;
+    } else {
+        while (h->next_ != nullptr) h = h->next_;
+    }
+    if (h == nullptr || h->next_ != nullptr || h->last_batch_ || host == nullptr ||
+        t < 0 || t >= h->last_t_ || h->n_vocab_ <= 0 || h->head_logits_ == nullptr) return false;
+    const OnDevice on_device(h->device_);
+    if (h->fuzzy_last_bitplane_ && !h->fuzzy_logits_ready_) {
+        if (h->head_ == nullptr || !h->head_->loaded() || h->head_mixed_ == nullptr) return false;
+        // ensure_head_logits clears the flag; replay metadata survives that clear
+        // and the next run() resets ready. No call from the disabled/exact path.
+        h->head_bitplane_used_ = true;
+        h->ensure_head_logits(h->last_t_);
+        if (cudaStreamSynchronize(h->cs_) != cudaSuccess) return false;
+        h->fuzzy_logits_ready_ = true;
+    }
+    return h->copy_logits(t, host);
 #endif
 }
 
