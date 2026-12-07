@@ -5848,10 +5848,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         P.start[groups] = entries;
         const uint64_t bb = lay.blob_bytes(d.layers);
+        auto* inclusive = d.fetch_inclusive ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
+        const bool lookahead = P.lookahead_step >= 0 && inclusive && inclusive->inclusive_host_active() &&
+                               !d.fetch_resident && d.fs == nullptr && d.peer == nullptr &&
+                               d.remote_count == 0 && tail_rank == 0;
         for (int q = 0; q < fetches; ++q) {       // the PCIe groups: staging slot q, entries after the VRAM ones
             const int64_t i0 = pcie_i0[q];
             P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
                                  : P.staging + (unsigned long long) q * (unsigned long long) bb;
+            if (lookahead && P.lookahead_take && P.pcie_mode == 2) {
+                const auto preloaded = P.lookahead_take(P.ctx, d.layers, ids[i0], (size_t) bb);
+                if (preloaded) P.ptr2[q] = preloaded; // same bytes; existing graph copies to the original dst2/staging
+            }
             P.start2[q] = entries;
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) {
@@ -6000,6 +6008,47 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (P.publish) P.publish(P.ctx);
             pt("fetch", fetches);
             if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine, beside the CPU's work
+            if (lookahead) {
+                const std::array<int32_t, 4> empty{{-1, -1, -1, -1}};
+                if (d.lookahead_gpu_history.size() != (size_t) P.lookahead_steps) {
+                    d.lookahead_gpu_history.assign((size_t) P.lookahead_steps, empty);
+                    d.lookahead_cpu_history.assign((size_t) P.lookahead_steps, empty);
+                }
+                auto& gpu = d.lookahead_gpu_history[(size_t) P.lookahead_step];
+                auto& cpu = d.lookahead_cpu_history[(size_t) P.lookahead_step];
+                gpu = cpu = empty;
+                for (int j = 0; j < fetches && j < 4; ++j) gpu[(size_t) j] = ids[pcie_i0[j]];
+                int nc = 0;
+                for (int j = 0; j < nd && nc < 4; ++j) {
+                    const int64_t i = distinct[j];
+                    if (kind[i] == -1 && ids[i] >= 0 && ids[i] < d.n_expert)
+                        cpu[(size_t) nc++] = ids[i];
+                }
+                const uint8_t* warm = nullptr;
+                const int64_t next = P.lookahead_next_layer;
+                if (next >= 0 && P.lookahead_step + 1 < P.lookahead_steps) {
+                    const size_t ns = (size_t) (P.lookahead_step + 1);
+                    const size_t bytes = (size_t) lay.blob_bytes(next);
+                    if (P.lookahead_submit && P.pcie_mode == 2 && d.src->pcie_layer(next)) {
+                        for (int32_t e : d.lookahead_gpu_history[ns]) {
+                            if (e < 0 || e >= d.n_expert ||
+                                d.host_res[(size_t) next * (size_t) d.n_expert + (size_t) e] >= 0 ||
+                                !inclusive->pinned(next, e)) continue;
+                            const uint8_t* b = inclusive->resident_blob(next, e);
+                            if (b) P.lookahead_submit(P.ctx, P.lookahead_step + 1, next, e, b, bytes);
+                        }
+                    }
+                    if (P.spin_lookahead && bytes >= 256u * 1024u) {
+                        for (int32_t e : d.lookahead_cpu_history[ns]) {
+                            if (e < 0 || e >= d.n_expert ||
+                                d.host_res[(size_t) next * (size_t) d.n_expert + (size_t) e] >= 0) continue;
+                            warm = inclusive->resident_blob(next, e);
+                            if (warm) break;
+                        }
+                    }
+                }
+                if (P.spin_lookahead) d.pool->set_spin_prefetch(warm);
+            }
         }
     } else {
         for (int64_t i = 0; i < n; ++i) {

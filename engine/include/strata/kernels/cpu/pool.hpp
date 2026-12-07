@@ -270,6 +270,12 @@ public:
     /// (nt x n_embd, copied), all of them pick the same `top` experts not in VRAM (`res_row[e] >= 0`) by their votes
     /// over the tokens' top k, and each reads its static slices of those blobs.  The next batch of any kind stops it.
     void prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row);
+    // Only immutable Inclusive Host mirror blobs (at least 256 KiB, valid until pool destruction).
+    void set_spin_prefetch(const uint8_t* blob) noexcept {
+        if (!spin_lut_) return;
+        spin_blob_.store(blob, std::memory_order_release);
+        spin_generation_.fetch_add(1, std::memory_order_release);
+    }
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -313,6 +319,9 @@ private:
     int phase_tasks(int64_t rows) const;
     int tasks_ = 0;
     void worker(int id);
+    const uint8_t* spin_lut_ = nullptr; // initialized before workers start
+    std::atomic<const uint8_t*> spin_blob_{nullptr};
+    std::atomic<uint64_t> spin_generation_{0};
     void drain(int id, ExpertScratch& scratch, uint32_t epoch);
     /// per_worker: one task per worker, task j on worker j (the static slices), none on the host
     void run_phase(int mode, int n_tasks, bool per_worker = false);
