@@ -6988,7 +6988,7 @@ bool native_expert_tq2_gpu_bench_launch_down_dispatch(
     const int32_t* n_groups, const int32_t* ent_dst, const void* hq,
     const NativeExpertLayout& L, float* out, void* stream) noexcept {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-    if (grid_groups <= 0) return false;
+    if (grid_groups <= 0 || !tq2_gpu_down_rows_ok(L)) return false;
     const int row_tiles = (int) ((L.n_embd + 31) / 32);
     const int row_chunks = tq_row_chunks();
     const dim3 grid((unsigned) ((row_tiles + row_chunks - 1) / row_chunks), (unsigned) grid_groups);
