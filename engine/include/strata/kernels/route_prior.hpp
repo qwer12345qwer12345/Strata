@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include "strata/core/p2_route_runtime.hpp"
 
 namespace strata::kernels {
 
@@ -11,5 +12,13 @@ namespace strata::kernels {
 /// (softmax over the 512 unbiased logits) renormalised over the 10 picked, as the native router does.
 void route_prior_top10(const float* logits, const int32_t* res_layer, float lambda, int32_t* ids, float* weights,
                        int n_tok, void* stream);
+
+// P2: generic runtime geometry (K <= generic router capacity 64).
+// stats points to mapped, per-token rows; writes complete before the doorbell.
+void route_gated_prior(const float* logits, const int32_t* res_layer, int32_t* ids, float* weights,
+                       int n_tok, int ne, int k, core::p2::PriorParams params,
+                       core::p2::PriorRow* stats, void* stream);
+// Read CPU's returned weight table after the existing CPU-completion flag.
+void route_return_weights(float* weights, const float* mapped_weights, int entries, void* stream);
 
 }  // namespace strata::kernels
