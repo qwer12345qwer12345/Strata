@@ -6,7 +6,6 @@
 #include <cstdlib>
 #include <limits>
 #include <optional>
-#include <span>
 
 namespace strata::core {
 inline std::optional<double> p2_fraction(const char* v, double lo, double hi) {
@@ -36,7 +35,8 @@ inline double p2_pcie_share(double link, double pool_cost, double ceiling, doubl
     const double anchored = std::round(neutral * 20.0) / 20.0 + (raw - neutral);
     return std::min(ceiling, std::max(0.10, anchored));
 }
-inline void p2_decay_usage(std::span<float> usage, float decay) {
+template<class Range>
+inline void p2_decay_usage(Range& usage, float decay) {
     for (float& v : usage) v *= decay;
 }
 inline std::uint64_t p2_floor_u64(double v) {
@@ -52,7 +52,8 @@ struct P2RecoveryConfig {
     std::uint64_t minimum = 0;
     double fast = 0, slow = 0, drop = 0, resume = 0; // EMA half-lives in windows; relative fractions
     bool valid() const {
-        return minimum && fast > 0 && slow > fast && drop > 0 && drop <= 1 && resume > 0 && resume < drop;
+        return minimum && std::isfinite(fast) && std::isfinite(slow) && fast > 0 && slow > fast &&
+               drop > 0 && drop <= 1 && resume > 0 && resume < drop;
     }
 };
 class P2Warmup {
