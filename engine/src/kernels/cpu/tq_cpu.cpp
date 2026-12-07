@@ -273,6 +273,15 @@ void tq_rows(TqIsa isa, int ggml_type, const uint8_t* w, size_t row_bytes, int n
         rows_pair_on(isa, kb, w, row_bytes, n, s.ptr, nt, out, r0, r1);
         return;
     }
+#if defined(STRATA_TQ_X86)
+    static const bool down_pair_v2 = [] {
+        const char* v = std::getenv("STRATA_TQ_AVXVNNI_PAIR_V2");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    if (down_pair_v2 && isa == TqIsa::avx2 && ggml_type == 144 &&
+        tq_detail::tq_rows_avx2_down(tq_detail::TqDownKernel::pair_v2,
+                                    tab,w,row_bytes,n,s.ptr,nt,out,r0,r1)) return;
+#endif
     rows_on(isa, tq_kbits(ggml_type), tab, w, row_bytes, n, s.ptr, nt, out, r0, r1);
 }
 
