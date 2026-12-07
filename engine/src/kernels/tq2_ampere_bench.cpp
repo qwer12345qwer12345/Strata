@@ -216,7 +216,10 @@ bool run_down(Case& c, int rows, int sw, int iters) {
     K::NativeExpertTq2GpuKernelAttributes ba{}, ta{};
     const bool attrs = K::native_expert_tq2_gpu_kernel_attributes(2, 1, 8, &ba) &&
                        K::native_expert_tq2_gpu_kernel_attributes(3, rows, sw, &ta);
-    const bool pass = attrs && st.down_rows_launches == 1 && e.max_abs <= 1e-6 && e.relative_rms <= 1e-7;
+    const double entries_per_run = (double) st.down_rows_entries / te;
+    const bool counts_ok = std::fabs(entries_per_run - c.nt) < 1e-9;
+    const bool pass = attrs && st.down_rows_launches == 1 && st.down_rows_fallback_launches == 0 &&
+                      counts_ok && e.max_abs <= 1e-6 && e.relative_rms <= 1e-7;
     std::printf("DOWN nt=%d R=%d SW=%d base=%.3fus tuned=%.3fus speedup=%.3fx abs=%.9g rms=%.9g entries/run=%.2f ",
                 c.nt, rows, sw, bt, tt, tt > 0 ? bt / tt : 0.0f, e.max_abs, e.relative_rms,
                 (double) st.down_rows_entries / te);

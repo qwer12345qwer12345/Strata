@@ -100,6 +100,27 @@ switches at the current launch_gu/launch_down dispatch points.
   resource extraction, RTX 3080 execution, or Compute Sanitizer run was
   performed. These are explicit hardware acceptance gates, not claimed tests.
 
+
+### New-kernel row tiles
+
+The paired GU kernel uses 8-lane subwarps and 32 paired rows per CTA
+(20 row CTAs per group for n_ff=640), with the 4 KiB staged TQ table.
+For Down, each CTA owns one R-by-subwarp tile; there is no inherited
+STRATA_TQ_ROWCH row-loop multiplier:
+
+| R | Subwarp | Rows/CTA | Row CTAs for n_embd=2560 | Static shared |
+|---:|---:|---:|---:|---:|
+| 2 | 8 | 64 | 40 | 6,976 B |
+| 4 | 8 | 128 | 20 | 6,976 B |
+| 2 | 16 | 32 | 80 | 6,976 B |
+| 4 | 16 | 64 | 40 | 6,976 B |
+| 2 | 32 | 16 | 160 | 6,976 B |
+| 4 | 32 | 32 | 80 | 6,976 B |
+
+All Down variants process entries in chunks of up to four. The benchmark
+asserts that device-side counters report exactly nt paired GU entries for
+nt<=6, nt GU fallback entries for nt=8, and nt Down entries per graph replay.
+
 ## Resource interpretation
 
 The staged paired Gate/Up kernel uses the 4 KiB TQ lookup table in shared
