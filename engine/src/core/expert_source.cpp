@@ -5749,7 +5749,32 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         auto* resident_file = d.fetch_resident ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         bool pick[kMaxWindowEntries];
-        if (fetch_on) {
+        static const bool nt_asymmetric = [] {
+            const char* v = std::getenv("STRATA_PCIE_NT_ASYMMETRIC");
+            return v && std::atoi(v) != 0;
+        }();
+        // Keep other ownership/transfer schemes and explicitly lossy tail skip on their original paths.
+        const bool asymmetric = nt_asymmetric && !P.device_hits_only && d.fs == nullptr &&
+                                d.peer == nullptr && d.remote_count == 0 && !d.fetch_resident && tail_rank == 0;
+        int nt_of[kMaxWindowEntries];
+        if (asymmetric) {
+            std::fill(nt_of, nt_of + n, 0);
+            for (int64_t i = 0; i < n; ++i) ++nt_of[first_of[i]];
+            PcieNtCandidate candidates[kMaxWindowEntries];
+            int nc = 0;
+            for (int q = 0; q < nd; ++q) {
+                pick[q] = false;
+                const int32_t e = ids[distinct[q]];
+                if (!skip_d[q] && e >= 0 && e < d.n_expert &&
+                    d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                    pcie_ok && d.src->pinned(d.layers, e)) {
+                    const float heat = use && std::isfinite(use[e]) ? use[e] : 0.0f;
+                    candidates[nc++] = {q, nt_of[distinct[q]], heat};
+                }
+            }
+            const int limit = (int) std::min<int64_t>(m, std::min<int64_t>(P.staging_cap, 64));
+            select_pcie_nt(candidates, nc, limit, 0, pick);
+        } else if (fetch_on) {
             int mq[kMaxWindowEntries], nm = 0;
             for (int q = 0; q < nd; ++q) {
                 pick[q] = false;
@@ -5786,7 +5811,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
-                    if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
+                    if (((asymmetric || fetch_on) ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
@@ -5800,6 +5825,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) kind[i] = kd;
+            if (asymmetric && e >= 0 && e < d.n_expert) {
+                if (kd == 1) d.pcie_nt_gpu.add(nt_of[i0]);
+                else if (kd == -1) d.pcie_nt_cpu.add(nt_of[i0]);
+            }
             if (kd != 0 || P.device_hits_only) continue;   // the VRAM groups first; skipped when planned on-device
             P.ptr[groups] = ptr;
             P.start[groups] = entries;
@@ -5810,6 +5839,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++entries;
                 }
             ++groups;
+        }
+        if (asymmetric && std::getenv("STRATA_PCIE_NT_STATS") &&
+            std::atoi(std::getenv("STRATA_PCIE_NT_STATS")) != 0) {
+            std::fprintf(stderr, "pcie_nt cumulative: gpu experts=%llu mean_nt=%.3f singleton_fraction=%.3f cpu experts=%llu mean_nt=%.3f singleton_fraction=%.3f\n",
+                         (unsigned long long) d.pcie_nt_gpu.experts, d.pcie_nt_gpu.mean(), d.pcie_nt_gpu.singleton_fraction(),
+                         (unsigned long long) d.pcie_nt_cpu.experts, d.pcie_nt_cpu.mean(), d.pcie_nt_cpu.singleton_fraction());
         }
         P.start[groups] = entries;
         const uint64_t bb = lay.blob_bytes(d.layers);

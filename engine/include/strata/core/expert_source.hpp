@@ -25,6 +25,7 @@
 #include "strata/core/inclusive_host.hpp"
 #include "strata/core/fetch_dampener.hpp"
 #include "strata/core/fetch_window_diag.hpp"
+#include "strata/core/pcie_nt_policy.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
@@ -654,6 +655,7 @@ struct ExpertDispatch {
     int pcie_num = 0;
     PcieModel pcie_model;          ///< Verifier::set_pcie_balance: the PCIe count from measured costs
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows
+    PcieNtStats pcie_nt_gpu, pcie_nt_cpu; ///< actual cold lane assignment, host dispatch only
     /// #588: routed (token, expert) entries the GPU computed from outside its cache in verify windows: read over PCIe
     /// (--pcie-frac, kind 1) or on another GPU (kind 2).  In neither cache_hits nor cache_refused.
     int64_t offload_entries = 0;
