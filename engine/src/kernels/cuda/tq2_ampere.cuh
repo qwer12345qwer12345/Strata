@@ -166,7 +166,7 @@ __global__ void __launch_bounds__(256,4) tq2_gpu_gu_pair_kernel(
 
 // nt>=3 one-pass sequential fusion: complete Gate pass -> 1KiB shared
 // gate[entry][32 columns] -> complete Up pass -> in-place SwiGLU -> Q8_1.
-// The same four partial accumulators are reused; weights are never revisited.
+// Four partial streams per entry are reused between Gate and Up; weights are never revisited.
 template<int NT,bool FUSED,bool COUNT>
 __global__ void __launch_bounds__(256,4) tq2_gpu_gu_seq_kernel(
     const unsigned long long* __restrict__ grp_ptr,const int32_t* __restrict__ grp_start,

@@ -7396,7 +7396,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 g_tq2_gpu_host_stats.gu_pair_blocks.fetch_add((uint64_t)launched.x*launched.y,std::memory_order_relaxed);
                 if(!g_tq2_gpu_gu_note.exchange(true,std::memory_order_relaxed))
                     std::fprintf(stderr,"strata tq2-gpu: GU %s NTcap=%d weights=1.00x regs_budget=%d shared=%dB grid=%u x %u\n",
-                        ntcap<=2?"paired":"one-pass-sequential",ntcap,ntcap==1?50:60,
+                        ntcap<=2?"paired":"one-pass-sequential",ntcap,ntcap==1?50:ntcap==8?63:60,
                         tq2_gpu_gu_shared_bytes(ntcap),launched.x,launched.y);
                 check("native_expert_grouped/tq2 fused");
                 gs_done=true;

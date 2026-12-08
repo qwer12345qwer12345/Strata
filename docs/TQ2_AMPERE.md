@@ -38,9 +38,9 @@ Therefore:
 - paired Gate+Up / two entries = 16.
 
 Compressing this to one or two accumulators changes FP32 association and
-cannot be advertised as bit-exact. The sequential kernel reuses the same
-four partial accumulators for Gate and then Up, so both matrices are still
-decoded once and the exact per-matrix tree is retained.
+cannot be advertised as bit-exact. The sequential kernel keeps four partial streams per entry for Gate,
+then reuses those same arrays for Up. Each matrix weight is decoded once
+and the exact per-matrix tree is retained.
 
 ## GU: paired short groups, one-pass sequential wide groups
 
@@ -55,9 +55,10 @@ Gate/Up/hidden global round trip.
 
 The capacity template can also serve groups smaller than the batch
 capacity: actual group NT<=2 takes the paired branch; actual NT>=3 takes
-the sequential branch. The mixed capacity kernel's maximum source live
-budget is 60 words because the paired short-group branch is present; the
-sequential branch itself uses 51.
+the sequential branch. The sequential branch holds four partial sums per
+entry and reuses them between Gate and Up. Its source live budget is
+4*NT+31 words; the mixed capacity kernel also contains the paired short-
+group branch, so its maximum is 60 words for NT=3/4/6 and 63 for NT=8.
 
 | NT | Executed path for an NT-sized group | GU weight decode amplification | Sequential live / kernel max budget (32-bit regs/thread) | Static SMEM |
 |---:|---|---:|---:|---:|
@@ -75,7 +76,8 @@ GU counter assertion per expert group:
 2 matrices * 640 rows * 20 TQ2_T blocks weight loads, independent of nt.
 The test increments this counter only on lane t=0 at each actual
 Split<144>::load invocation. It asserts equality, not a host-side estimate:
-25,600 loads per expert group for every nt=1,2,3,4,6,8.
+25,600 loads per expert group for every nt=1,2,3,4,6,8. NT affects the
+number of activation applications, not the number of weight decodes.
 Raw-GU diagnostics use the same one-pass schedule but write FP32 Gate/Up
 for comparison; the production fused path writes only Q8_1.
 
