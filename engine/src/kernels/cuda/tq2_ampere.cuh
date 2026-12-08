@@ -164,24 +164,43 @@ __global__ void __launch_bounds__(256,4) tq2_gpu_gu_seq_kernel(
         const uint8_t* blob=(const uint8_t*)grp_ptr[g];
         const uint8_t* rg=blob+(size_t)r*L.gu_row;
         const uint8_t* ru=blob+L.up_off+(size_t)r*L.gu_row;
-        for(int c=0;c<nt;++c) {
-            float v=0.0f;
-            tq2_row_dot_160_sub8<COUNT>(rg,xq+(size_t)ent_tok[e0+c]*80,t,v,grid);
-            if(t==0) { if constexpr(FUSED) sh[c][sw]=v; else gate[(size_t)(e0+c)*640+r]=v; }
-        }
-        __syncthreads();
-        for(int c=0;c<nt;++c) {
-            float v=0.0f;
-            tq2_row_dot_160_sub8<COUNT>(ru,xq+(size_t)ent_tok[e0+c]*80,t,v,grid);
-            if(t==0) {
-                if constexpr(FUSED) sh[c][sw]=__fmul_rn(sh[c][sw]/(1.0f+__expf(-sh[c][sw])),v);
-                else up[(size_t)(e0+c)*640+r]=v;
+        if(nt<=2) {
+            int off[2]={ent_tok[e0]*80,nt==2?ent_tok[e0+1]*80:0};
+            float a[2],b[2];
+            row_dot2_160_sub8<2,true,COUNT>(rg,ru,xq,off,nt,t,a,b,grid);
+            if constexpr(FUSED) {
+                for(int c=0;c<2;++c) if(c<nt&&t==c)
+                    sh[c][sw]=__fmul_rn(a[c]/(1.0f+__expf(-a[c])),b[c]);
+                __syncthreads();
+                if(warp<nt) q8_1_store(sh[warp][lane],hq,(long long)(e0+warp)*640+blockIdx.x*32+lane);
+                __syncthreads();
+            } else {
+                for(int c=0;c<2;++c) if(c<nt&&t==c) {
+                    gate[(size_t)(e0+c)*640+r]=a[c];
+                    up[(size_t)(e0+c)*640+r]=b[c];
+                }
             }
-        }
-        __syncthreads();
-        if constexpr(FUSED) {
-            if(warp<nt) q8_1_store(sh[warp][lane],hq,(long long)(e0+warp)*640+blockIdx.x*32+lane);
+        } else {
+            // Complete Gate pass, then complete Up pass; four accumulators are reused.
+            for(int c=0;c<nt;++c) {
+                float v=0.0f;
+                tq2_row_dot_160_sub8<COUNT>(rg,xq+(size_t)ent_tok[e0+c]*80,t,v,grid);
+                if(t==0) { if constexpr(FUSED) sh[c][sw]=v; else gate[(size_t)(e0+c)*640+r]=v; }
+            }
             __syncthreads();
+            for(int c=0;c<nt;++c) {
+                float v=0.0f;
+                tq2_row_dot_160_sub8<COUNT>(ru,xq+(size_t)ent_tok[e0+c]*80,t,v,grid);
+                if(t==0) {
+                    if constexpr(FUSED) sh[c][sw]=__fmul_rn(sh[c][sw]/(1.0f+__expf(-sh[c][sw])),v);
+                    else up[(size_t)(e0+c)*640+r]=v;
+                }
+            }
+            __syncthreads();
+            if constexpr(FUSED) {
+                if(warp<nt) q8_1_store(sh[warp][lane],hq,(long long)(e0+warp)*640+blockIdx.x*32+lane);
+                __syncthreads();
+            }
         }
     }
 }

@@ -7477,16 +7477,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     else
 #endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-    if(g_exp_phase==3&&L.gu_type==144&&tq2_gpu_gu_pair_mode()==1) {
-        const int ntcap=tq2_gpu_nt_capacity(cap_entries);
-        const bool count=g_tq2_gpu_count_weight_decodes.load(std::memory_order_relaxed);
-        if(ntcap!=0&&tq2_gpu_gu_pair_ok(L)&&tq2_gpu_gu_resource_ok(ntcap,false,count)) {
-            const dim3 launched=tq2_gpu_launch_gu(ntcap,false,count,gy,s,grp_ptr,grp_start,n_groups,ent_tok,X,L,gate,up,nullptr);
-            if(launched.x!=0) {
-                g_tq2_gpu_host_stats.gu_pair_launches.fetch_add(1,std::memory_order_relaxed);
-                g_tq2_gpu_host_stats.gu_pair_blocks.fetch_add((uint64_t)launched.x*launched.y,std::memory_order_relaxed);
-            }
-        } else g_tq2_gpu_host_stats.gu_pair_fallback_launches.fetch_add(1,std::memory_order_relaxed);
+    const int raw_ntcap=tq2_gpu_nt_capacity(cap_entries);
+    const bool raw_count=g_tq2_gpu_count_weight_decodes.load(std::memory_order_relaxed);
+    if(g_exp_phase==3&&L.gu_type==144&&tq2_gpu_gu_pair_mode()==1&&raw_ntcap!=0&&
+       tq2_gpu_gu_pair_ok(L)&&tq2_gpu_gu_resource_ok(raw_ntcap,false,raw_count)) {
+        const dim3 launched=tq2_gpu_launch_gu(raw_ntcap,false,raw_count,gy,s,grp_ptr,grp_start,n_groups,ent_tok,X,L,gate,up,nullptr);
+        if(launched.x!=0) {
+            g_tq2_gpu_host_stats.gu_pair_launches.fetch_add(1,std::memory_order_relaxed);
+            g_tq2_gpu_host_stats.gu_pair_blocks.fetch_add((uint64_t)launched.x*launched.y,std::memory_order_relaxed);
+        }
     } else
 #endif
     if (!expdec_gu(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up))   // STRATA_EXPDEC=1
