@@ -158,17 +158,20 @@ struct NativeExpertTq2GpuStats {
     uint64_t gu_pair_entries = 0, gu_pair_fallback_entries = 0;
     uint64_t down_rows_launches = 0, down_rows_blocks = 0, down_rows_fallback_launches = 0;
     uint64_t down_rows_entries = 0;
+    uint64_t gu_weight_decodes = 0, down_weight_decodes = 0;
 };
 struct NativeExpertTq2GpuKernelAttributes {
     int registers_per_thread = 0, local_bytes_per_thread = 0, shared_bytes_per_block = 0, max_threads_per_block = 0;
 };
 NativeExpertTq2GpuStats native_expert_tq2_gpu_stats() noexcept;
 void native_expert_tq2_gpu_reset_stats() noexcept;
-/// kernel: 0 baseline GU, 1 fused paired GU, 2 baseline down, 3 tuned down, 4 raw diagnostic GU (rows/subwarp select the variant).
-bool native_expert_tq2_gpu_kernel_attributes(int kernel, int rows, int subwarp,
+/// Benchmark-only switch: instrument actual Split<144>::load calls. Leave disabled in production.
+void native_expert_tq2_gpu_set_decode_counting(bool enabled) noexcept;
+/// kernel: 0 baseline GU, 1 fused GU, 2 baseline down, 3 tuned down, 4 raw GU; nt_capacity selects the exact instantiation.
+bool native_expert_tq2_gpu_kernel_attributes(int kernel, int rows, int subwarp, int nt_capacity,
                                               NativeExpertTq2GpuKernelAttributes* out) noexcept;
-/// Benchmark-only direct launch for the R=1/2/4 x Subwarp=8/16/32 CUDA Graph sweep; bypasses env dispatch.
-bool native_expert_tq2_gpu_bench_launch_down_rows(int rows, int subwarp, int64_t grid_groups,
+/// Benchmark-only direct launch for the R=2/4 x Subwarp=8/16/32 x NT-capacity CUDA Graph sweep; bypasses env dispatch.
+bool native_expert_tq2_gpu_bench_launch_down_rows(int rows, int subwarp, int nt_capacity, int64_t grid_groups,
                                                    const unsigned long long* grp_ptr, const int32_t* grp_start,
                                                    const int32_t* n_groups, const int32_t* ent_dst, const void* hq,
                                                    const NativeExpertLayout& L, float* out, void* stream) noexcept;
@@ -178,7 +181,7 @@ bool native_expert_tq2_gpu_bench_launch_down_baseline(int64_t grid_groups,
                                                        const int32_t* n_groups, const int32_t* ent_dst, const void* hq,
                                                        const NativeExpertLayout& L, float* out, void* stream) noexcept;
 /// Benchmark-only wrapper around the real launch_down<144> environment dispatch.
-bool native_expert_tq2_gpu_bench_launch_down_dispatch(int64_t grid_groups,
+bool native_expert_tq2_gpu_bench_launch_down_dispatch(int64_t grid_groups, int64_t cap_entries,
                                                        const unsigned long long* grp_ptr, const int32_t* grp_start,
                                                        const int32_t* n_groups, const int32_t* ent_dst, const void* hq,
                                                        const NativeExpertLayout& L, float* out, void* stream) noexcept;
