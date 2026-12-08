@@ -53,6 +53,9 @@ namespace vnni {
 #define STRATA_PAIR_FN
 #endif
 #include "tq_avx2_pair.inl"
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#include "tq_avx2_gu_fused.inl"
+#endif
 }  // namespace vnni
 
 bool tq_vnni_on() {
@@ -249,6 +252,55 @@ void tq_rows_avx2(int kb, const int16_t* table, const uint8_t* w, size_t row_byt
     else if (kb == 5) plain::rows_t<5>(table, w, row_bytes, n, a, nt, out, r0, r1);   // experimental TQK5X
     else if (kb == 4) plain::rows_t<4>(table, w, row_bytes, n, a, nt, out, r0, r1);   // experimental TQK4X
     else plain::rows_t<7>(table, w, row_bytes, n, a, nt, out, r0, r1);
+}
+
+// Explicit opt-in kernel entry; the public tq_gu_rows dispatcher owns the
+// environment switch. The test can call this entry independently for paired A/B.
+bool tq_gu_rows_avx2_fused_mode(bool pipe, int kb, const int16_t* table, const uint8_t* gate, const uint8_t* up,
+                          size_t row_bytes, int n, const TqAct* const* a, int nt,
+                          float* const* gp, float* const* upout, int r0, int r1) {
+#if STRATA_AVXVNNI && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+    if (kb != 8 || n <= 0 || n > kTqMaxN || n % 128 != 0 ||
+        row_bytes < (size_t)(n / 128) * 34 || r0 < 0 || r1 <= r0 ||
+        !tq_vnni_on()) return false;
+    switch (nt) {
+        case 1:
+            if (pipe) vnni::gu_pipe_tile<1>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1);
+            else vnni::gu_tile<1>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1);
+            return true;
+        case 2:
+            if (pipe) vnni::gu_pipe_tile<2>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1);
+            else vnni::gu_tile<2>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1);
+            return true;
+        case 3:
+            if (pipe) vnni::gu_pipe_tile<3>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1);
+            else vnni::gu_tile<3>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1);
+            return true;
+        case 4:
+            if (pipe) vnni::gu_pipe_tile<4>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1);
+            else vnni::gu_tile<4>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1);
+            return true;
+        case 6:
+            if (pipe) vnni::gu_pipe_tile<6>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1);
+            else vnni::gu_tile<6>(table, gate, up, row_bytes, n, a, gp, upout, r0, r1);
+            return true;
+        default: return false;
+    }
+#else
+    (void)pipe; (void)kb; (void)table; (void)gate; (void)up; (void)row_bytes; (void)n;
+    (void)a; (void)nt; (void)gp; (void)upout; (void)r0; (void)r1;
+    return false;
+#endif
+}
+
+bool tq_gu_rows_avx2_fused(int kb, const int16_t* table, const uint8_t* gate, const uint8_t* up,
+                          size_t row_bytes, int n, const TqAct* const* a, int nt,
+                          float* const* gp, float* const* upout, int r0, int r1) {
+    static const bool pipe = [] {
+        const char* v = std::getenv("STRATA_TQ_AVXVNNI_GU_PIPE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return tq_gu_rows_avx2_fused_mode(pipe, kb, table, gate, up, row_bytes, n, a, nt, gp, upout, r0, r1);
 }
 
 }  // namespace strata::kernels::cpu::tq_detail

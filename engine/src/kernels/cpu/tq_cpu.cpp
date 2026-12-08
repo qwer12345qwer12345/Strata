@@ -296,8 +296,24 @@ void tq_gu_rows(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, si
         if (pair) rows_pair_on(isa, kb, w, gu_row, n, s.ptr, nt, o, r0, r1);
         else rows_on(isa, kb, tab, w, gu_row, n, s.ptr, nt, o, r0, r1);
     };
-    rows(blob, gp);
-    rows(blob + up_off, up);
+    bool fused = false;
+#if defined(STRATA_TQ_X86)
+    // Read once, independent of the WIDE/PAIR row experiments. Leave the
+    // old dispatcher untouched for scalar, AVX-512, unsupported shapes and
+    // builds/CPUs without AVX-VNNI.
+    static const bool gu_fused_on = [] {
+        const char* v = std::getenv("STRATA_TQ_AVXVNNI_GU_FUSED");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    if (gu_fused_on && isa == TqIsa::avx2 && ggml_type == 144 &&
+        gu_row != 0 && r1 > 0 && up_off / gu_row >= (size_t)r1)
+        fused = tq_detail::tq_gu_rows_avx2_fused(kb, tab, blob, blob + up_off, gu_row,
+                                                n, s.ptr, nt, gp, up, r0, r1);
+#endif
+    if (!fused) {
+        rows(blob, gp);
+        rows(blob + up_off, up);
+    }
     for (int t = 0; t < nt; ++t)
         for (int r = r0; r < r1; ++r) {
             const float g = gp[t][r], u = up[t][r];
