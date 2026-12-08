@@ -313,7 +313,7 @@ void tq_gu_rows(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, si
     const int16_t* tab = tq_state_table_for(ggml_type);
     const ActSet& s = unpack_all(act, n, nt);
     thread_local std::vector<float> gbuf, ubuf;
-    const size_t nr = (size_t) r1;
+    const size_t nr = (size_t) r1;   // row r of token t at [t * r1 + r]
     if (gbuf.size() < nr * kTqMaxTokens) { gbuf.resize(nr * kTqMaxTokens); ubuf.resize(nr * kTqMaxTokens); }
     float* gp[kTqMaxTokens];
     float* up[kTqMaxTokens];
@@ -322,7 +322,7 @@ void tq_gu_rows(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, si
         up[t] = ubuf.data() + (size_t) t * nr;
     }
     const int kb = tq_kbits(ggml_type);
-    const bool pair = ggml_type >= 147 && ggml_type <= 149;
+    const bool pair = ggml_type >= 147 && ggml_type <= 149;   // Gyro-L pair trellis: its own kernels
     auto rows = [&](const uint8_t* w, float* const* o) {
         if (pair) rows_pair_on(isa, kb, w, gu_row, n, s.ptr, nt, o, r0, r1);
         else rows_on(isa, kb, tab, w, gu_row, n, s.ptr, nt, o, r0, r1);
@@ -332,7 +332,7 @@ void tq_gu_rows(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, si
     for (int t = 0; t < nt; ++t)
         for (int r = r0; r < r1; ++r) {
             const float g = gp[t][r], u = up[t][r];
-            ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+            ff[t][r] = (g / (1.f + std::exp(-g))) * u;   // native_gu_rows' SwiGLU expression
         }
 }
 
