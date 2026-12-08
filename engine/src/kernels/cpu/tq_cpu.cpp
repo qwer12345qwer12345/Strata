@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include "strata/platform/cpu_relax.hpp"
 
 // The AVX2 / AVX-512 units (tq_avx2.cpp, tq_avx512.cpp) exist on x86-64 builds only; anything else (arm64: the Metal build)
 // runs the scalar kernel.
@@ -191,13 +192,16 @@ const char* tq_isa_name(TqIsa isa) {
 
 namespace tq_detail {
 
-void unpack_act(const void* q8_0, int n, TqAct& a) {
-    const uint8_t* p = (const uint8_t*) q8_0;
-    for (int b = 0; b < n / 32; ++b, p += 34) {   // block_q8_0: fp16 d, 32 x int8
+static void unpack_act_range(const void* q8_0, int first, int last, TqAct& a) {
+    const uint8_t* p = (const uint8_t*) q8_0 + (size_t) first * 34;
+    for (int b = first; b < last; ++b, p += 34) {
         a.d[b] = tq_half_to_float(tq_ld16(p));
         const int8_t* q = (const int8_t*) (p + 2);
         for (int j = 0; j < 32; ++j) a.q[32 * b + j] = q[j];
     }
+}
+void unpack_act(const void* q8_0, int n, TqAct& a) {
+    unpack_act_range(q8_0, 0, n / 32, a);
 }
 
 void tq_rows_scalar(int kb, const int16_t* tab, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
@@ -332,10 +336,10 @@ void tq_gu_rows(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, si
         }
 }
 
-bool tq_act_cache_build(TqActCache& cache, const void* const* act, int count, int n) {
+bool tq_act_cache_prepare(TqActCache& cache, const void* const* act, int count, int n) {
     cache.count = 0;
     cache.n = 0;
-    if (act == nullptr || count <= 0 || count > kTqMaxTokens || n <= 0 || n > kTqMaxN) return false;
+    if (act == nullptr || count <= 0 || n <= 0 || n > kTqMaxN || n % 32 != 0) return false;
     for (int i = 0; i < count; ++i) {
         if (act[i] == nullptr) { cache.count = 0; return false; }
         int found = -1;
@@ -345,10 +349,36 @@ bool tq_act_cache_build(TqActCache& cache, const void* const* act, int count, in
         if (cache.count == kTqMaxTokens) { cache.count = 0; return false; }
         const int slot = cache.count++;
         cache.source[slot] = act[i];
-        tq_detail::unpack_act(act[i], n, cache.items[slot]);
+        cache.work[slot].next.store(0, std::memory_order_relaxed);
+        cache.work[slot].completed.store(0, std::memory_order_relaxed);
     }
     cache.n = n;
     return cache.count > 0;
+}
+
+// Completion RMWs join all chunk writes. No token is read before the acquire observes completion.
+// Workers can contribute different chunks of even a single-token activation.
+static void ensure_tq_token(const TqActCache& cache, int slot) {
+    const int blocks = cache.n / 32;
+    constexpr int step = TqActCache::blocks_per_chunk;
+    const int chunks = (blocks + step - 1) / step;
+    auto& w = cache.work[slot];
+    if (w.completed.load(std::memory_order_acquire) == chunks) return;
+    for (;;) {
+        int k = w.next.load(std::memory_order_relaxed);
+        if (k >= chunks) break;
+        if (!w.next.compare_exchange_weak(k, k + 1, std::memory_order_relaxed)) continue;
+        const int first = k * step;
+        const int last = first + step < blocks ? first + step : blocks;
+        tq_detail::unpack_act_range(cache.source[slot], first, last, cache.items[slot]);
+        w.completed.fetch_add(1, std::memory_order_acq_rel);
+    }
+    while (w.completed.load(std::memory_order_acquire) != chunks) strata_cpu_pause();
+}
+bool tq_act_cache_build(TqActCache& cache, const void* const* act, int count, int n) {
+    if (!tq_act_cache_prepare(cache, act, count, n)) return false;
+    for (int slot = 0; slot < cache.count; ++slot) ensure_tq_token(cache, slot);
+    return true;
 }
 
 bool tq_gu_rows_cached(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
@@ -362,6 +392,7 @@ bool tq_gu_rows_cached(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_
         for (int j = 0; j < cache.count; ++j)
             if (cache.source[j] == act[t]) { found = j; break; }
         if (found < 0) return false;
+        ensure_tq_token(cache, found);
         ptr[t] = &cache.items[found];
     }
     ScopedActOverride override(ptr, n, nt);

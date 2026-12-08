@@ -1470,12 +1470,13 @@ void ExpertPool::dep_task(int i, int diagnostic_worker, bool ready) {
         const int e = i / dep_k_gu_, p = i % dep_k_gu_;
         const int h = (int) f.n_ff;
         const bool fused = ready && ready_fused_quant_;
-        const bool guided = ready && guided_slice_on_;
-        const int units = fused ? h / 32 : h;
+        const bool guided = ready && guided_slice_on_ && h % 32 == 0 && f.n_embd % 4 == 0;
+        const int quantum = fused || guided ? 32 : 1;
+        const int units = h / quantum;
         const int slice0 = guided ? guided_gu_bounds_[(size_t) p] : (int) ((int64_t) units * p / dep_k_gu_);
         const int slice1 = guided ? guided_gu_bounds_[(size_t) p + 1] : (int) ((int64_t) units * (p + 1) / dep_k_gu_);
-        const int r0 = fused ? slice0 * 32 : slice0;
-        const int r1 = fused ? slice1 * 32 : slice1;
+        const int r0 = slice0 * quantum;
+        const int r1 = slice1 * quantum;
         SplitBufMulti& sb = split_multi_[(size_t) e];
         const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
         const TqActCache* const cache = shared_tq_cache_valid_ ? shared_tq_cache_.get() : nullptr;
@@ -1520,10 +1521,11 @@ void ExpertPool::dep_task(int i, int diagnostic_worker, bool ready) {
     if (wait_ns > 0) dg_w_[(size_t) diagnostic_worker].dependency_wait.fetch_add(wait_ns, std::memory_order_relaxed);
     }
     const int h = (int) f.n_embd;
-    const int r0 = ready && guided_slice_on_ ? guided_dn_bounds_[(size_t) p]
-                                             : (int) ((int64_t) h * p / dep_k_dn_);
-    const int r1 = ready && guided_slice_on_ ? guided_dn_bounds_[(size_t) p + 1]
-                                             : (int) ((int64_t) h * (p + 1) / dep_k_dn_);
+    const bool guided = ready && guided_slice_on_ && f.n_ff % 32 == 0 && h % 4 == 0;
+    const int r0 = guided ? 4 * guided_dn_bounds_[(size_t) p]
+                          : (int) ((int64_t) h * p / dep_k_dn_);
+    const int r1 = guided ? 4 * guided_dn_bounds_[(size_t) p + 1]
+                          : (int) ((int64_t) h * (p + 1) / dep_k_dn_);
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
@@ -1677,13 +1679,14 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         narithmetic_ = arithmetic;
         shared_tq_cache_valid_ = false;
         ready_fused_quant_ = false;
+#if defined(STRATA_NATIVE_EXPERTS)
         if (shared_unpack_on_ && shared_tq_cache_ && tq_kernels_enabled()) {
             const void* unique[kTqMaxTokens] = {};
             int unique_count = 0;
             bool cacheable = true;
             for (int e = 0; e < nb && cacheable; ++e) {
                 const NativeFmt* const efmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
-                if (!tq_supported(efmt->gu_type)) continue;
+                if (!tq_supported(efmt->gu_type) || efmt->gu_act != 8) continue;
                 if (efmt->n_embd != f.n_embd || mjobs_[e].nt < 0 || mjobs_[e].nt > kTqMaxTokens) {
                     cacheable = false;
                     break;
@@ -1701,9 +1704,10 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                 }
             }
             if (cacheable && unique_count > 0)
-                shared_tq_cache_valid_ = tq_act_cache_build(*shared_tq_cache_, unique, unique_count,
+                shared_tq_cache_valid_ = tq_act_cache_prepare(*shared_tq_cache_, unique, unique_count,
                                                             (int) f.n_embd);
         }
+#endif
         if (dep_mode) {
             // BW-G (STRATA_POOL_DEP=1): the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
             const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
@@ -1720,18 +1724,20 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                     for (int e = 0; e < nb; ++e) {
                         const NativeFmt* const efmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
                         if (efmt->n_ff != f.n_ff || q2_native_kernels(efmt->gu_type) ||
-                            q2_native_kernels(efmt->d_type) || !native_gu_q8_1_fusion_supported(*efmt)) {
+                            q2_native_kernels(efmt->d_type) || !native_gu_q8_fusion_supported(*efmt)) {
                             ready_fused_quant_ = false;
                             break;
                         }
                     }
                 }
-                const int gu_units = ready_fused_quant_ ? (int) (f.n_ff / 32) : (int) f.n_ff;
+                const bool guided = guided_slice_on_ && f.n_ff % 32 == 0 && f.n_embd % 4 == 0;
+                const int gu_units = ready_fused_quant_ || guided ? (int) (f.n_ff / 32) : (int) f.n_ff;
                 dep_k_gu_ = (std::max)(1, (std::min)(gu_units, requested_gu));
-                if (guided_slice_on_) {
-                    const int gu_rows = ready_fused_quant_ ? (int) (f.n_ff / 32) : (int) f.n_ff;
-                    if (!ReadyExpertDag::build_guided_bounds(gu_rows, dep_k_gu_, guided_gu_bounds_) ||
-                        !ReadyExpertDag::build_guided_bounds((int) f.n_embd, dep_k_dn_, guided_dn_bounds_))
+                if (guided) {
+                    dep_k_gu_ = ReadyExpertDag::guided_parts(gu_units, requested_gu, nb);
+                    dep_k_dn_ = ReadyExpertDag::guided_parts((int) f.n_embd / 4, dep_k_dn_, nb);
+                    if (!ReadyExpertDag::build_guided_bounds(gu_units, dep_k_gu_, guided_gu_bounds_) ||
+                        !ReadyExpertDag::build_guided_bounds((int) f.n_embd / 4, dep_k_dn_, guided_dn_bounds_))
                         std::abort();
                 }
                 ready_->reset(nb, dep_k_gu_, dep_k_dn_, 1, spin_before_sleep_, ready_fused_quant_);

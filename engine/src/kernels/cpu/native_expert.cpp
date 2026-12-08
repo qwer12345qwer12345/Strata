@@ -537,8 +537,8 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     traits(f.d_act).from_float(h, dst, f.n_ff);
 }
 
-bool native_quant_h_q8_1_slice(const NativeFmt& f, const float* h, void* dst, int r0, int r1) {
-    if (f.d_act != pq::kTQ8_1 || f.had_d || act_dump().on || f.n_ff % 32 != 0 ||
+bool native_quant_h_q8_slice(const NativeFmt& f, const float* h, void* dst, int r0, int r1) {
+    if ((f.d_act != pq::kTQ8_1 && f.d_act != pq::kTQ8_0) || f.had_d || act_dump().on || f.n_ff % 32 != 0 ||
         r0 < 0 || r1 < r0 || r1 > f.n_ff || r0 % 32 != 0 || r1 % 32 != 0)
         return false;
     if (r0 == r1) return true;
@@ -548,9 +548,13 @@ bool native_quant_h_q8_1_slice(const NativeFmt& f, const float* h, void* dst, in
     return true;
 }
 
-bool native_gu_q8_1_fusion_supported(const NativeFmt& f) {
-    return f.d_act == pq::kTQ8_1 && !f.had_d && !act_dump().on && f.n_ff > 0 &&
-           f.n_ff <= FF && f.n_ff % 32 == 0 && traits(f.d_act).has_from_float();
+bool native_gu_q8_fusion_supported(const NativeFmt& f) {
+    // Rebase only dispatches with no per-blob tail and known independent rows.
+    return (f.d_act == pq::kTQ8_1 || f.d_act == pq::kTQ8_0) &&
+           (tq_rows_own(f.gu_type) || f.gu_type == 3 || f.gu_type == 7) &&
+           f.tail_off == 0 && !f.had_d && !act_dump().on && f.n_ff > 0 &&
+           f.n_ff <= FF && f.n_ff % 32 == 0 && blck_size_of(f.d_act) == 32 &&
+           traits(f.d_act).has_from_float();
 }
 
 int native_gu_mt_min(int gu_type) {
@@ -922,19 +926,28 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 
 bool native_gu_quant_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, void* const* hq,
                           int r0, int r1, NativeArithmetic arithmetic, const TqActCache* shared_tq_act) {
-    if (!native_gu_q8_1_fusion_supported(f) || nt < 0 || nt > MAXT ||
+    if (!native_gu_q8_fusion_supported(f) || nt < 0 || nt > MAXT ||
         r0 < 0 || r1 < r0 || r1 > f.n_ff || r0 % 32 != 0 || r1 % 32 != 0)
         return false;
     if (nt == 0 || r0 == r1) return true;
-    float tmp[MAXT][FF];
+    // Compact 64-row scratch: at most 2 KiB of SwiGLU values for eight tokens.
+    // Shifting both matrices by the same row offset leaves up_off unchanged.
+    // Do not rebase formats carrying per-expert scale tails.
+    constexpr int tile = 64;
+    alignas(64) float tmp[MAXT][tile];
     float* ff[MAXT];
     for (int t = 0; t < nt; ++t) ff[t] = tmp[t];
-    if (arithmetic == NativeArithmetic::WindowInvariant)
-        native_gu_rows_invariant(f, blob, act, nt, ff, r0, r1, shared_tq_act);
-    else
-        native_gu_rows(f, blob, act, nt, ff, r0, r1, shared_tq_act);
-    for (int t = 0; t < nt; ++t)
-        if (!native_quant_h_q8_1_slice(f, tmp[t], hq[t], r0, r1)) return false;
+    const Tr q = traits(f.d_act);
+    for (int first = r0; first < r1; first += tile) {
+        const int count = (std::min)(tile, r1 - first);
+        const uint8_t* rows = blob + (size_t) first * f.gu_row;
+        if (arithmetic == NativeArithmetic::WindowInvariant)
+            native_gu_rows_invariant(f, rows, act, nt, ff, 0, count, shared_tq_act);
+        else
+            native_gu_rows(f, rows, act, nt, ff, 0, count, shared_tq_act);
+        for (int t = 0; t < nt; ++t)
+            q.from_float(tmp[t], static_cast<uint8_t*>(hq[t]) + row_size_of(f.d_act, first), count);
+    }
     return true;
 }
 

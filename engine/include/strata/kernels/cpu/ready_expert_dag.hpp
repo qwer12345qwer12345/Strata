@@ -46,6 +46,12 @@ public:
         remaining_.store(experts * stride_, std::memory_order_relaxed);
     }
 
+    // Extra tail resolution is bounded by the existing per-phase capacity, never by worker affinity.
+    static int guided_parts(int units, int requested, int experts) noexcept {
+        const int cap = 4096 / experts;
+        const int doubled = requested > cap / 2 ? cap : requested * 2;
+        return units < doubled ? units : doubled;
+    }
     // Build front-large / tail-small ranges once on the host. Every part is non-empty,
     // ranges are contiguous, and their sizes are monotonically non-increasing.
     static bool build_guided_bounds(int rows, int parts, int* bounds) noexcept {
