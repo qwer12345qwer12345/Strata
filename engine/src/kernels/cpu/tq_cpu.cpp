@@ -2,6 +2,7 @@
 // kernel, the activation unpacking and the run-time ISA choice.  Compiled for the baseline x86-64 (no AVX), so
 // everything here runs on any CPU; the AVX2 / AVX-512 kernels are in their own translation units.
 #include "strata/kernels/cpu/tq_cpu.hpp"
+#include "strata/kernels/cpu/tq_shared_unpack.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
 #include "tq_states.hpp"
@@ -190,13 +191,16 @@ const char* tq_isa_name(TqIsa isa) {
 
 namespace tq_detail {
 
-void unpack_act(const void* q8_0, int n, TqAct& a) {
-    const uint8_t* p = (const uint8_t*) q8_0;
-    for (int b = 0; b < n / 32; ++b, p += 34) {   // block_q8_0: fp16 d, 32 x int8
+static void unpack_act_range(const void* q8_0, int first, int last, TqAct& a) {
+    const uint8_t* p = (const uint8_t*) q8_0 + (size_t) first * 34;
+    for (int b = first; b < last; ++b, p += 34) {
         a.d[b] = tq_half_to_float(tq_ld16(p));
         const int8_t* q = (const int8_t*) (p + 2);
         for (int j = 0; j < 32; ++j) a.q[32 * b + j] = q[j];
     }
+}
+void unpack_act(const void* q8_0, int n, TqAct& a) {
+    unpack_act_range(q8_0, 0, n / 32, a);
 }
 
 void tq_rows_scalar(int kb, const int16_t* tab, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
@@ -225,15 +229,41 @@ struct ActSet {
     const tq_detail::TqAct* ptr[kTqMaxTokens];
 };
 
+// A scoped, thread-local override lets the cached path reuse the original Gu dispatcher
+// (including optional AVX-VNNI specializations) without changing its public call shape.
+thread_local const tq_detail::TqAct* const* shared_act_override = nullptr;
+thread_local int shared_act_override_n = 0;
+thread_local int shared_act_override_nt = 0;
+
 ActSet& unpack_all(const void* const* act, int n, int nt) {
     thread_local std::unique_ptr<ActSet> set;
     if (!set) set.reset(new ActSet);
+    if (shared_act_override != nullptr && shared_act_override_n == n && shared_act_override_nt == nt) {
+        for (int t = 0; t < nt; ++t) set->ptr[t] = shared_act_override[t];
+        return *set;
+    }
     for (int t = 0; t < nt; ++t) {
         tq_detail::unpack_act(act[t], n, set->act[t]);
         set->ptr[t] = &set->act[t];
     }
     return *set;
 }
+
+struct ScopedActOverride {
+    const tq_detail::TqAct* const* previous = shared_act_override;
+    int previous_n = shared_act_override_n;
+    int previous_nt = shared_act_override_nt;
+    ScopedActOverride(const tq_detail::TqAct* const* act, int n, int nt) {
+        shared_act_override = act;
+        shared_act_override_n = n;
+        shared_act_override_nt = nt;
+    }
+    ~ScopedActOverride() {
+        shared_act_override = previous;
+        shared_act_override_n = previous_n;
+        shared_act_override_nt = previous_nt;
+    }
+};
 
 void rows_on(TqIsa isa, int kb, const int16_t* tab, const uint8_t* w, size_t row_bytes, int n,
              const tq_detail::TqAct* const* a, int nt, float* const* out, int r0, int r1) {
@@ -303,6 +333,32 @@ void tq_gu_rows(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, si
             const float g = gp[t][r], u = up[t][r];
             ff[t][r] = (g / (1.f + std::exp(-g))) * u;   // native_gu_rows' SwiGLU expression
         }
+}
+
+bool tq_act_cache_build(TqActCache& cache, const void* const* act, int count, int n) {
+    if (!tq_act_cache_prepare(cache, act, count, n)) return false;
+    for (int slot = 0; slot < cache.count; ++slot) tq_act_cache_ensure_token(cache, slot, tq_detail::unpack_act_range);
+    return true;
+}
+
+bool tq_gu_rows_cached(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+                       const void* const* act, int nt, const TqActCache& cache, float* const* ff, int r0, int r1) {
+    if (!tq_isa_ok(isa) || act == nullptr || nt <= 0 || nt > kTqMaxTokens || cache.n != n ||
+        cache.count <= 0 || cache.count > kTqMaxTokens)
+        return false;
+    const tq_detail::TqAct* ptr[kTqMaxTokens];
+    for (int t = 0; t < nt; ++t) {
+        int found = -1;
+        for (int j = 0; j < cache.count; ++j)
+            if (cache.source[j] == act[t]) { found = j; break; }
+        if (found < 0) return false;
+        tq_act_cache_ensure_token(cache, found, tq_detail::unpack_act_range);
+        ptr[t] = &cache.items[found];
+    }
+    ScopedActOverride override(ptr, n, nt);
+    // Keep the original dispatcher in the call chain so independent TQ ISA/Gu fusions remain available.
+    tq_gu_rows(isa, ggml_type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+    return true;
 }
 
 }  // namespace strata::kernels::cpu

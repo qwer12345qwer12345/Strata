@@ -1,4 +1,5 @@
 # cmake/backends/cpu.cmake - the CPU side of the root project: strata_kernels_cpu, its native (ggml-cpu) expert rows and the CPU-only tests.
+set(_STRATA_CPU_BACKEND_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}")
 #
 # Every block below is a macro: it runs in the scope of the caller (CMakeLists.txt calls it where the block used to be), so variables, targets and
 # their order are those of the single-file CMakeLists.txt it was cut from (cleanup 5.4; the build graph is identical).
@@ -498,6 +499,9 @@ endmacro()
 # the CPU-only test programs (pool, affinity, placement, ISA guard, SDE runs)
 macro(strata_cpu_tests)
 if(STRATA_BUILD_TESTS)
+  if(STRATA_NATIVE_EXPERTS)
+    include("${_STRATA_CPU_BACKEND_CMAKE_DIR}/cpu_pool_opt_test.cmake")
+  endif()
   if(WIN32)
     add_executable(pool_affinity_test src/kernels/cpu/pool_affinity_test.cpp)
     target_link_libraries(pool_affinity_test PRIVATE strata_kernels_cpu)
@@ -564,6 +568,8 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME tqp_cpu_test_avx2_fast COMMAND ${CMAKE_COMMAND} -E env STRATA_TQP_AVX2_FAST=1 STRATA_FORCE_AVX2=1 $<TARGET_FILE:tqp_cpu_test>)
     set_tests_properties(tqp_cpu_test tqp_cpu_test_avx2 tqp_cpu_test_fast tqp_cpu_test_avx2_fast PROPERTIES TIMEOUT 120)
   endif()
+
+
 
   add_executable(expert_parity src/kernels/cpu/expert_parity.cpp)
   target_link_libraries(expert_parity PRIVATE strata_kernels_cpu)

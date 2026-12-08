@@ -537,6 +537,26 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     traits(f.d_act).from_float(h, dst, f.n_ff);
 }
 
+bool native_quant_h_q8_slice(const NativeFmt& f, const float* h, void* dst, int r0, int r1) {
+    if ((f.d_act != pq::kTQ8_1 && f.d_act != pq::kTQ8_0) || f.had_d || act_dump().on || f.n_ff % 32 != 0 ||
+        r0 < 0 || r1 < r0 || r1 > f.n_ff || r0 % 32 != 0 || r1 % 32 != 0)
+        return false;
+    if (r0 == r1) return true;
+    const Tr q = traits(f.d_act);
+    if (!q.has_from_float()) return false;
+    q.from_float(h + r0, static_cast<uint8_t*>(dst) + row_size_of(f.d_act, r0), r1 - r0);
+    return true;
+}
+
+bool native_gu_q8_fusion_supported(const NativeFmt& f) {
+    // Rebase only dispatches with no per-blob tail and known independent rows.
+    return (f.d_act == pq::kTQ8_1 || f.d_act == pq::kTQ8_0) &&
+           (tq_rows_own(f.gu_type) || f.gu_type == 3 || f.gu_type == 7) &&
+           f.tail_off == 0 && !f.had_d && !act_dump().on && f.n_ff > 0 &&
+           f.n_ff <= FF && f.n_ff % 32 == 0 && blck_size_of(f.d_act) == 32 &&
+           traits(f.d_act).has_from_float();
+}
+
 int native_gu_mt_min(int gu_type) {
     // #152: from how many tokens the multi-token kernels run (ggml's vec_dot below that).  The default 2 is the
     // measured-fastest rule, but a token's expert rows then round differently alone than in a group, so greedy output
@@ -558,7 +578,7 @@ int native_gu_mt_min(int gu_type) {
 
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
-                    int r0, int r1) {
+                    int r0, int r1, const TqActCache* shared_tq_act) {
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
     // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
     // first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  STRATA_NO_IQ512 drops an AVX-512 CPU to the
@@ -675,6 +695,10 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // The trellis types (TQ2_T / TQK6 / TQK7): Strata's own kernels (tq_cpu.hpp), for every group size - they decode
     // a block once for all the tokens and give each token the same bits whatever the group (no #152 rule needed).
     if (tq_rows_own(f.gu_type)) {
+        if (shared_tq_act != nullptr &&
+            tq_gu_rows_cached(tq_isa(), f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd,
+                              act, nt, *shared_tq_act, ff, r0, r1))
+            return;
         tq_gu_rows(tq_isa(), f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
@@ -896,8 +920,42 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
 // Keep one dispatch implementation: only width-sensitive IQ kernels need a different arithmetic path.
 // Already invariant kernels (including NVFP4) retain their shared decoding and scale handling.
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
-                    float* const* ff, int r0, int r1) {
-    native_gu_rows_impl<NativeArithmetic::Default>(f, blob, act, nt, ff, r0, r1);
+                    float* const* ff, int r0, int r1, const TqActCache* shared_tq_act) {
+    native_gu_rows_impl<NativeArithmetic::Default>(f, blob, act, nt, ff, r0, r1, shared_tq_act);
+}
+
+bool native_gu_quant_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, void* const* hq,
+                          int r0, int r1, NativeArithmetic arithmetic, const TqActCache* shared_tq_act) {
+    if (!native_gu_q8_fusion_supported(f) || nt < 0 || nt > MAXT ||
+        r0 < 0 || r1 < r0 || r1 > f.n_ff || r0 % 32 != 0 || r1 % 32 != 0)
+        return false;
+    if (nt == 0 || r0 == r1) return true;
+    // Compact 64-row scratch: at most 2 KiB of SwiGLU values for eight tokens.
+    // Shifting both matrices by the same row offset leaves up_off unchanged.
+    // Do not rebase formats carrying per-expert scale tails.
+    constexpr int tile = 64;
+    alignas(64) float tmp[MAXT][tile];
+    float* ff[MAXT];
+    for (int t = 0; t < nt; ++t) ff[t] = tmp[t];
+    const Tr q = traits(f.d_act);
+    // Fusion alone must not unpack again for each compact tile. This cache is
+    // task-local unless the independent layer-shared switch supplied a cache.
+    if (shared_tq_act == nullptr && tq_rows_own(f.gu_type)) {
+        thread_local TqActCache task_cache;
+        if (!tq_act_cache_build(task_cache, act, nt, (int) f.n_embd)) return false;
+        shared_tq_act = &task_cache;
+    }
+    for (int first = r0; first < r1; first += tile) {
+        const int count = (std::min)(tile, r1 - first);
+        const uint8_t* rows = blob + (size_t) first * f.gu_row;
+        if (arithmetic == NativeArithmetic::WindowInvariant)
+            native_gu_rows_invariant(f, rows, act, nt, ff, 0, count, shared_tq_act);
+        else
+            native_gu_rows(f, rows, act, nt, ff, 0, count, shared_tq_act);
+        for (int t = 0; t < nt; ++t)
+            q.from_float(tmp[t], static_cast<uint8_t*>(hq[t]) + row_size_of(f.d_act, first), count);
+    }
+    return true;
 }
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
@@ -906,8 +964,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
 }
 
 void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
-                              float* const* ff, int r0, int r1) {
-    native_gu_rows_impl<NativeArithmetic::WindowInvariant>(f, blob, act, nt, ff, r0, r1);
+                              float* const* ff, int r0, int r1, const TqActCache* shared_tq_act) {
+    native_gu_rows_impl<NativeArithmetic::WindowInvariant>(f, blob, act, nt, ff, r0, r1, shared_tq_act);
 }
 
 void native_down_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
