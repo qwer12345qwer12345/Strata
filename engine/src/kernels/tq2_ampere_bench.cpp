@@ -240,7 +240,7 @@ bool run_gu(Case& c,int iters) {
     const auto st=K::native_expert_tq2_gpu_stats();
     K::native_expert_tq2_gpu_set_decode_counting(false);
     const Err eg=compare(bg,og),eu=compare(bu,ou);
-    const uint64_t expected=(uint64_t)c.nt*2*640*20;
+    const uint64_t expected=(uint64_t)2*640*20;
     const bool counts=st.gu_pair_launches==1&&st.gu_pair_fallback_launches==0&&
         st.gu_pair_entries==(uint64_t)c.nt&&st.gu_weight_decodes==expected;
     if(!poison(c,c.scratch,c.fa+bytes)||!capture(c,3,opt)||!launch(opt,c)||!wait_stream(c)) return false;
@@ -275,7 +275,7 @@ bool run_fused_gu(Case& c,int iters) {
        !cuda_ok(cudaMemcpy(fused.data(),hq,bytes,cudaMemcpyDeviceToHost),"counted fused hq")) return false;
     const auto st=K::native_expert_tq2_gpu_stats();
     K::native_expert_tq2_gpu_set_decode_counting(false);
-    const uint64_t expected=(uint64_t)c.nt*2*640*20;
+    const uint64_t expected=(uint64_t)2*640*20;
     bool exact=base==fused;
     for(size_t i=0;i<bytes;i+=sizeof(block_q8_1)) {
         bool all_ff=true;
@@ -366,7 +366,7 @@ bool run_full(Case& c) {
     const auto st=K::native_expert_tq2_gpu_stats();
     K::native_expert_tq2_gpu_set_decode_counting(false);
     const Err err=compare(baseline,optimized);
-    const uint64_t gu_expected=(uint64_t)c.nt*2*640*20,down_expected=(uint64_t)H*5;
+    const uint64_t gu_expected=(uint64_t)2*640*20,down_expected=(uint64_t)H*5;
     const bool pass=err.max_abs==0&&err.relative_rms==0&&st.gu_pair_launches==1&&st.down_rows_launches==1&&
         st.gu_pair_fallback_launches==0&&st.down_rows_fallback_launches==0&&
         st.gu_pair_entries==(uint64_t)c.nt&&st.down_rows_entries==(uint64_t)c.nt&&
@@ -423,7 +423,7 @@ bool run_offset_stride() {
     bad=c.L; bad.n_ff=639;
     const bool refused_f=!K::native_expert_tq2_gpu_bench_launch_down_rows(2,32,8,1,c.grp_ptr,c.grp_start,c.n_groups,c.ent_dst,c.hq,bad,c.out,c.stream);
     const bool counts=counted.gu_pair_entries==7&&counted.down_rows_entries==7&&
-        counted.gu_weight_decodes==(uint64_t)7*2*640*20&&counted.down_weight_decodes==(uint64_t)2*H*5;
+        counted.gu_weight_decodes==(uint64_t)2*2*640*20&&counted.down_weight_decodes==(uint64_t)2*H*5;
     const bool pass=sentinel&&refused_h&&refused_f&&counts&&err.max_abs==0&&err.relative_rms==0&&
         counted.gu_pair_launches==1&&counted.down_rows_launches==1&&
         counted.gu_pair_fallback_launches==0&&counted.down_rows_fallback_launches==0;

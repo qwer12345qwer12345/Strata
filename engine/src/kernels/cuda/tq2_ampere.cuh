@@ -35,25 +35,50 @@ __device__ __forceinline__ float tq2_apply_loaded(const TqLane& w,const Tq2Apply
 
 // Baseline row_dot_160_sub8 uses p[4][NC]: four independent FP32 streams
 // per matrix/entry are required by its exact reduction tree.
-template<bool COUNT>
-__device__ __forceinline__ void tq2_row_dot_160_sub8(
-    const uint8_t* row,const block_q8_1* x,int t,float& result,
+// Sequential one-pass GU helper: one weight block is decoded once and
+// applied to every entry. Four FP32 partial streams per entry preserve the
+// exact baseline p[4][NC] reduction tree; the activation fragment is serial.
+template<int NT,bool FUSED,bool COUNT>
+__device__ __forceinline__ void tq2_row_dot_160_multi_sub8(
+    const uint8_t* row,const block_q8_1* xq,const int32_t* ent_tok,int e0,int nt,
+    int t,int r,int sw,float (&sh)[NT][32],float* gate,float* up,bool gate_pass,
     const uint32_t* __restrict__ s_grid) {
-    float p0=0.0f,p1=0.0f,p2=0.0f,p3=0.0f;
+    float p0[NT],p1[NT],p2[NT],p3[NT];
 #pragma unroll
+    for(int c=0;c<NT;++c) p0[c]=p1[c]=p2[c]=p3[c]=0.0f;
+#pragma unroll 1
     for(int j=0;j<5;++j) {
 #pragma unroll
         for(int v=0;v<4;++v) {
             const int kbx=v+4*j,iqs=4*t;
             const TqLane w=Split<144>::template load<true>(row,kbx,iqs,s_grid);
             if constexpr(COUNT) if(t==0) atomicAdd(&g_tq2_gpu_device_stats[3],1ULL);
-            const float xval=Split<144>::apply(w,x+kbx*4,iqs);
-            if(v==0) p0+=xval; else if(v==1) p1+=xval; else if(v==2) p2+=xval; else p3+=xval;
+#pragma unroll 1
+            for(int c=0;c<nt;++c) {
+                const Tq2ApplyInput a=tq2_load_apply(xq+(size_t)ent_tok[e0+c]*80+kbx*4,iqs);
+                const float val=tq2_apply_loaded(w,a);
+                if(v==0) p0[c]+=val;
+                else if(v==1) p1[c]+=val;
+                else if(v==2) p2[c]+=val;
+                else p3[c]+=val;
+            }
         }
     }
-    result=__fadd_rn(__fadd_rn(p0,p2),__fadd_rn(p1,p3));
+#pragma unroll 1
+    for(int c=0;c<nt;++c) {
+        float val=__fadd_rn(__fadd_rn(p0[c],p2[c]),__fadd_rn(p1[c],p3[c]));
 #pragma unroll
-    for(int o=4;o>0;o>>=1) result+=__shfl_xor_sync(0xffffffffu,result,o);
+        for(int o=4;o>0;o>>=1) val+=__shfl_xor_sync(0xffffffffu,val,o);
+        if(t==0) {
+            if constexpr(FUSED) {
+                if(gate_pass) sh[c][sw]=val;
+                else sh[c][sw]=__fmul_rn(sh[c][sw]/(1.0f+__expf(-sh[c][sw])),val);
+            } else {
+                if(gate_pass) gate[(size_t)(e0+c)*640+r]=val;
+                else up[(size_t)(e0+c)*640+r]=val;
+            }
+        }
+    }
 }
 
 // Paired GU: decode Gate and Up once each, share the Q8_1 fragment.
@@ -181,21 +206,11 @@ __global__ void __launch_bounds__(256,4) tq2_gpu_gu_seq_kernel(
                 }
             }
         } else {
-            // Complete Gate pass, then complete Up pass; four accumulators are reused.
-            for(int c=0;c<nt;++c) {
-                float v=0.0f;
-                tq2_row_dot_160_sub8<COUNT>(rg,xq+(size_t)ent_tok[e0+c]*80,t,v,grid);
-                if(t==0) { if constexpr(FUSED) sh[c][sw]=v; else gate[(size_t)(e0+c)*640+r]=v; }
-            }
+            // One Gate weight decode is applied across all nt activations.
+            tq2_row_dot_160_multi_sub8<NT,FUSED,COUNT>(rg,xq,ent_tok,e0,nt,t,r,sw,sh,gate,up,true,grid);
             __syncthreads();
-            for(int c=0;c<nt;++c) {
-                float v=0.0f;
-                tq2_row_dot_160_sub8<COUNT>(ru,xq+(size_t)ent_tok[e0+c]*80,t,v,grid);
-                if(t==0) {
-                    if constexpr(FUSED) sh[c][sw]=__fmul_rn(sh[c][sw]/(1.0f+__expf(-sh[c][sw])),v);
-                    else up[(size_t)(e0+c)*640+r]=v;
-                }
-            }
+            // One Up weight decode is applied across all nt activations.
+            tq2_row_dot_160_multi_sub8<NT,FUSED,COUNT>(ru,xq,ent_tok,e0,nt,t,r,sw,sh,gate,up,false,grid);
             __syncthreads();
             if constexpr(FUSED) {
                 if(warp<nt) q8_1_store(sh[warp][lane],hq,(long long)(e0+warp)*640+blockIdx.x*32+lane);

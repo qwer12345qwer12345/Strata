@@ -63,18 +63,19 @@ sequential branch itself uses 51.
 |---:|---|---:|---:|---:|
 | 1 | Paired Gate+Up | **1.00x** | 50 / 50 | 4,224 B |
 | 2 | Paired Gate+Up | **1.00x** | 60 / 60 | 4,352 B |
-| 3 | One-pass sequential Gate → Up | **1.00x** | 51 / 60 | 4,480 B |
-| 4 | One-pass sequential Gate → Up | **1.00x** | 51 / 60 | 4,608 B |
-| 6 | One-pass sequential Gate → Up | **1.00x** | 51 / 60 | 4,864 B |
-| 8 | One-pass sequential Gate → Up | **1.00x** | 51 / 60 | 5,120 B |
+| 3 | One-pass sequential Gate → Up | **1.00x** | 43 / 60 | 4,480 B |
+| 4 | One-pass sequential Gate → Up | **1.00x** | 47 / 60 | 4,608 B |
+| 6 | One-pass sequential Gate → Up | **1.00x** | 55 / 60 | 4,864 B |
+| 8 | One-pass sequential Gate → Up | **1.00x** | 63 / 63 | 5,120 B |
 
 The budget is an explicit source live-value allocation, not a compiler
 register report. Runtime function attributes remain the hard gate.
 
 GU counter assertion per expert group:
-nt * 2 matrices * 640 rows * 20 TQ2_T blocks weight loads.
+2 matrices * 640 rows * 20 TQ2_T blocks weight loads, independent of nt.
 The test increments this counter only on lane t=0 at each actual
-Split<144>::load invocation. It asserts equality, not a host-side estimate.
+Split<144>::load invocation. It asserts equality, not a host-side estimate:
+25,600 loads per expert group for every nt=1,2,3,4,6,8.
 Raw-GU diagnostics use the same one-pass schedule but write FP32 Gate/Up
 for comparison; the production fused path writes only Q8_1.
 
@@ -107,8 +108,9 @@ The accumulator count differs by SW:
 Source budget:
 SW8: 3*R*NT + 34 registers/thread;
 SW16/32: R*NT + 34.
-The fixed 34-word allowance is decoded weight 5 + one Q8_1 fragment 5 +
-decode temporaries 8 + address/control 12 + reduction/store 4.
+GU sequential source budget is 4*NT accumulators + 5 decoded-weight words +
+5 activation words + 8 decode temporaries + 12 address/control + 1 result.
+The mixed kernel's paired branch has a 60-word maximum for NT=3/4/6.
 Only shapes at or below 64 are compiled into the dispatch matrix. Unsupported
 shapes are rejected before launch; they do not silently run a re-decode
 variant.
