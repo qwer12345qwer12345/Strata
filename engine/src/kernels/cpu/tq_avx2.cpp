@@ -48,6 +48,7 @@ namespace vnni {
 #include "tq_avx2_rows.inl"
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 #include "tq_avx2_pair_v2.inl"
+#include "tq_avx2_down_nb5.inl"
 #endif
 #define STRATA_PAIR_VNNI 1
 #if defined(__GNUC__) || defined(__clang__)
@@ -229,6 +230,30 @@ bool tq_rows_avx2_down(TqDownKernel mode, const int16_t* table, const uint8_t* w
     if (!tq_vnni_on() || n <= 0 || n > kTqMaxN || n % 128 != 0 ||
         row_bytes < (size_t)(n / 128) * 34 || nt < 1 || nt > kTqMaxTokens ||
         r0 < 0 || r1 < r0) return false;
+    if (mode == TqDownKernel::down_nb5) {
+        // The fixed-displacement kernels require the real Down stride.
+        // Padded rows and all other dimensions retain the generic PAIR_V2.
+        if (n == 640 && row_bytes == 170) {
+            if (nt == 1 || nt == 2) {
+                const int end = r1 - ((r1 - r0) & 3);
+                if (nt == 1) vnni::down_nb5_quad<1>(table,w,a,out,r0,end);
+                else vnni::down_nb5_quad<2>(table,w,a,out,r0,end);
+                r0 = end;
+            } else if (nt == 3 || nt == 4 || nt == 6) {
+                const int end = r1 - ((r1 - r0) & 1);
+                switch (nt) {
+                    case 3: vnni::down_nb5_pair<3>(table,w,a,out,r0,end); break;
+                    case 4: vnni::down_nb5_pair<4>(table,w,a,out,r0,end); break;
+                    case 6: vnni::down_nb5_pair<6>(table,w,a,out,r0,end); break;
+                }
+                r0 = end;
+            }
+        }
+        if (r0 == r1) return true;
+        // For a four-row tile, a two-row remainder uses the prior generic
+        // pair; its odd single-row tail is handled by WIDE as before.
+        mode = TqDownKernel::pair_v2;
+    }
     if (mode == TqDownKernel::pair_v2) {
         const int end = r1 - ((r1 - r0) & 1);
         switch (nt) {
