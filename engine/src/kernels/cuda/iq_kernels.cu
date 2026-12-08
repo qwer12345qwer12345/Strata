@@ -4642,8 +4642,8 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
                 else tuned = tq2_gpu_launch_down_rows<4, 32>(grid.y, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 const uint64_t calls = g_tq2_gpu_host_stats.down_rows_launches.fetch_add(1, std::memory_order_relaxed) + 1;
                 g_tq2_gpu_host_stats.down_rows_blocks.fetch_add((uint64_t) tuned.x * tuned.y, std::memory_order_relaxed);
-                if (!g_tq2_gpu_down_note.exchange(true, std::memory_order_relaxed))
-                    std::fprintf(stderr, "strata tq2-gpu: kernel=tq2_gpu_down_rows_kernel<144,R=%d,SW=%d> SM86 rows_per_CTA=%u grid=%u x %u shared=9856B launch=%llu\n",
+                if (!g_tq2_gpu_down_note[(rows==4?3:0)+(subwarp==8?0:subwarp==16?1:2)].exchange(true, std::memory_order_relaxed))
+                    std::fprintf(stderr, "strata tq2-gpu: kernel=tq2_gpu_down_rows_kernel<R=%d,SW=%d,true> SM86 rows_per_CTA=%u grid=%u x %u shared=9856B launch=%llu\n",
                                  rows, subwarp, (unsigned) ((256 / subwarp) * rows), tuned.x, tuned.y, (unsigned long long) calls);
                 return;
             }
@@ -7491,7 +7491,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     else
 #endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-    if (g_exp_phase==3 && L.gu_type==144 && tq2_gpu_gu_pair_mode()==1 &&
+    if (g_exp_phase==3 && L.gu_type==144 && tq2_gpu_gu_pair_mode()!=0 && tq2_gpu_gu_pair_mode()==1 &&
         tq2_gpu_gu_pair_ok(L) && tq2_gpu_resource_ok<tq2_gpu_gu_pair_kernel<false>>()) {
         const dim3 grid((unsigned)(L.n_ff/32),(unsigned)gy);
         tq2_gpu_gu_pair_kernel<false><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,X,L,gate,up,nullptr);

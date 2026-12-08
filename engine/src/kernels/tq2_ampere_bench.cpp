@@ -209,20 +209,32 @@ void print_attr(const char* n, const K::NativeExpertTq2GpuKernelAttributes& a) {
     std::printf("%s numRegs=%d localSizeBytes=%d sharedSizeBytes=%d maxThreads=%d",
                 n, a.registers_per_thread, a.local_bytes_per_thread, a.shared_bytes_per_block, a.max_threads_per_block);
 }
+bool resource_gate(int kernel,int r,int sw,const char* name) {
+    K::NativeExpertTq2GpuKernelAttributes a{};
+    const bool queried=K::native_expert_tq2_gpu_kernel_attributes(kernel,r,sw,&a);
+    print_attr(name,a);
+    const bool pass=queried && a.registers_per_thread<=64 && a.local_bytes_per_thread==0;
+    std::printf(" R=%d SW=%d resource=%s\n",r,sw,pass?"PASS":"FAIL");
+    return pass;
+}
+bool poison(Case& c,void* ptr,size_t bytes) {
+    return cuda_ok(cudaMemsetAsync(ptr,0xff,bytes,c.stream),"poison output");
+}
 bool run_gu(Case& c, int iters) {
     const size_t bytes = (size_t) c.nt * F * sizeof(float);
     std::vector<float> bg((size_t) c.nt * F), bu(bg.size()), og(bg.size()), ou(bg.size());
     Graph base, opt;
+    if(!resource_gate(4,1,8,"raw-GU")) return false;
     set_env("STRATA_TQ2_GPU_GU_PAIR", "0"); set_env("STRATA_TQ2_GPU_DOWN_ROWS", "0");
     K::native_expert_tq2_gpu_reset_stats();
-    if (!capture(c, 3, base) || !launch(base, c) || !wait_stream(c) ||
+    if (!poison(c,c.scratch,c.fa+bytes) || !capture(c, 3, base) || !launch(base, c) || !wait_stream(c) ||
         !cuda_ok(cudaMemcpy(bg.data(), c.scratch, bytes, cudaMemcpyDeviceToHost), "copy baseline gate") ||
         !cuda_ok(cudaMemcpy(bu.data(), (uint8_t*) c.scratch + c.fa, bytes, cudaMemcpyDeviceToHost), "copy baseline up")) return false;
     float bt = 0; int be = 0;
     if (!time_graph(base, c, iters, bt, be)) return false;
     set_env("STRATA_TQ2_GPU_GU_PAIR", "1");
     K::native_expert_tq2_gpu_reset_stats();
-    if (!capture(c, 3, opt) || !launch(opt, c) || !wait_stream(c) ||
+    if (!poison(c,c.scratch,c.fa+bytes) || !capture(c, 3, opt) || !launch(opt, c) || !wait_stream(c) ||
         !cuda_ok(cudaMemcpy(og.data(), c.scratch, bytes, cudaMemcpyDeviceToHost), "copy paired gate") ||
         !cuda_ok(cudaMemcpy(ou.data(), (uint8_t*) c.scratch + c.fa, bytes, cudaMemcpyDeviceToHost), "copy paired up")) return false;
     float ot = 0; int oe = 0;
@@ -252,18 +264,19 @@ bool run_gu(Case& c, int iters) {
 bool run_fused_gu(Case& c,int iters) {
     const size_t bytes=(size_t)c.nt*(F/32)*sizeof(block_q8_1);
     std::vector<uint8_t> a(bytes),b(bytes);
-    const void* hq=(const uint8_t*)c.scratch+3*c.fa;
+    void* hq=(uint8_t*)c.scratch+3*c.fa;
     Graph base,opt;
+    if(!resource_gate(1,1,8,"fused-GU")) return false;
     set_env("STRATA_TQ2_GPU_GU_PAIR","0");
     set_env("STRATA_TQ2_GPU_DOWN_ROWS","0");
     K::native_expert_tq2_gpu_reset_stats();
-    if(!capture(c,1,base)||!launch(base,c)||!wait_stream(c)||
+    if(!poison(c,hq,bytes)||!capture(c,1,base)||!launch(base,c)||!wait_stream(c)||
        !cuda_ok(cudaMemcpy(a.data(),hq,bytes,cudaMemcpyDeviceToHost),"base hq")) return false;
     float bt=0,ot=0; int be=0,oe=0;
     if(!time_graph(base,c,iters,bt,be)) return false;
     set_env("STRATA_TQ2_GPU_GU_PAIR","1");
     K::native_expert_tq2_gpu_reset_stats();
-    if(!capture(c,1,opt)||!launch(opt,c)||!wait_stream(c)||
+    if(!poison(c,hq,bytes)||!capture(c,1,opt)||!launch(opt,c)||!wait_stream(c)||
        !cuda_ok(cudaMemcpy(b.data(),hq,bytes,cudaMemcpyDeviceToHost),"fused hq")||
        !time_graph(opt,c,iters,ot,oe)) return false;
     const auto st=K::native_expert_tq2_gpu_stats();
@@ -272,7 +285,9 @@ bool run_fused_gu(Case& c,int iters) {
     const bool counts=st.gu_pair_launches==1 && st.gu_pair_fallback_launches==0 &&
         st.gu_pair_entries==(uint64_t)(c.nt<=6?c.nt*oe:0) &&
         st.gu_pair_fallback_entries==(uint64_t)(c.nt>6?c.nt*oe:0);
-    const bool exact=a==b;
+    bool exact=a==b;
+    for(size_t i=0;i<bytes;i+=sizeof(block_q8_1))
+        if(a[i]==0xff && a[i+1]==0xff) exact=false;
     const bool pass=exact && counts && attrs && attr.registers_per_thread<=64 && attr.local_bytes_per_thread==0;
     std::printf("GU_FUSED nt=%d baseline_us=%.3f fused_us=%.3f q8_1_byte_exact=%d ",c.nt,bt,ot,(int)exact);
     print_attr("fused",attr); std::printf(" %s\n",pass?"PASS":"FAIL");
@@ -282,6 +297,7 @@ bool run_down(Case& c, int rows, int sw, int iters) {
     const size_t bytes = (size_t) c.nt * H * sizeof(float);
     std::vector<float> bo((size_t) c.nt * H), to(bo.size());
     Graph prep, base, tuned;
+    if(!resource_gate(3,rows,sw,"tuned-Down")) return false;
     set_env("STRATA_TQ2_GPU_GU_PAIR", "0");
     set_env("STRATA_TQ2_GPU_DOWN_ROWS", "0");
     set_env("STRATA_TQ2_GPU_DOWN_SUBWARP", "8");
@@ -292,7 +308,7 @@ bool run_down(Case& c, int rows, int sw, int iters) {
     const void* hq = (const uint8_t*) c.scratch + 3 * c.fa;
 
     // Benchmark the audited baseline Down kernel alone, not GU+SwiGLU+Down.
-    if (!capture_down_baseline(c, hq, base) || !launch(base, c) || !wait_stream(c) ||
+    if (!poison(c,c.out,bytes) || !capture_down_baseline(c, hq, base) || !launch(base, c) || !wait_stream(c) ||
         !cuda_ok(cudaMemcpy(bo.data(), c.out, bytes, cudaMemcpyDeviceToHost), "copy baseline down")) return false;
     float bt = 0; int be = 0;
     if (!time_graph(base, c, iters, bt, be)) return false;
@@ -303,6 +319,7 @@ bool run_down(Case& c, int rows, int sw, int iters) {
     set_env("STRATA_TQ2_GPU_DOWN_ROWS", rows == 1 ? "0" : rb);
     set_env("STRATA_TQ2_GPU_DOWN_SUBWARP", sb);
     K::native_expert_tq2_gpu_reset_stats();
+    if(!poison(c,c.out,bytes)) return false;
     const bool tuned_captured = rows == 1 ? capture_down_bench(c, rows, sw, hq, tuned)
                                          : capture_down_dispatch(c, hq, tuned);
     if (!tuned_captured || !launch(tuned, c) || !wait_stream(c) ||
@@ -325,6 +342,32 @@ bool run_down(Case& c, int rows, int sw, int iters) {
                 (unsigned long long) st.down_rows_launches, (unsigned long long) st.down_rows_blocks,
                 (unsigned long long) st.down_rows_fallback_launches, entries_per_run);
     std::printf("%s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+// Composition test: actual grouped production dispatcher, both opt-ins on.
+bool run_full(Case& c) {
+    const size_t bytes=(size_t)c.nt*H*sizeof(float);
+    std::vector<float> a((size_t)c.nt*H),b(a.size());
+    Graph base,opt;
+    set_env("STRATA_TQ2_GPU_GU_PAIR","0"); set_env("STRATA_TQ2_GPU_DOWN_ROWS","0");
+    K::native_expert_tq2_gpu_reset_stats();
+    if(!poison(c,c.out,bytes)||!capture(c,0,base)||!launch(base,c)||!wait_stream(c)||
+       !cuda_ok(cudaMemcpy(a.data(),c.out,bytes,cudaMemcpyDeviceToHost),"full base")) return false;
+    set_env("STRATA_TQ2_GPU_GU_PAIR","1"); set_env("STRATA_TQ2_GPU_DOWN_ROWS","2");
+    set_env("STRATA_TQ2_GPU_DOWN_SUBWARP","8");
+    K::native_expert_tq2_gpu_reset_stats();
+    if(!poison(c,c.out,bytes)||!capture(c,0,opt)||!launch(opt,c)||!wait_stream(c)||
+       !cuda_ok(cudaMemcpy(b.data(),c.out,bytes,cudaMemcpyDeviceToHost),"full opt")) return false;
+    const Err err=compare(a,b);
+    const auto st=K::native_expert_tq2_gpu_stats();
+    const bool pass=err.max_abs==0.0 && err.relative_rms==0.0 &&
+        st.gu_pair_launches==1 && st.down_rows_launches==1 &&
+        st.gu_pair_fallback_launches==0 && st.down_rows_fallback_launches==0 &&
+        st.gu_pair_entries==(uint64_t)(c.nt<=6?c.nt:0) &&
+        st.gu_pair_fallback_entries==(uint64_t)(c.nt>6?c.nt:0) &&
+        st.down_rows_entries==(uint64_t)c.nt;
+    std::printf("FULL nt=%d max_abs_diff=%.9g relative_rms=%.9g %s\n",
+        c.nt,err.max_abs,err.relative_rms,pass?"PASS":"FAIL");
     return pass;
 }
 } // namespace
@@ -352,6 +395,7 @@ int main(int argc, char** argv) {
         if (!make_case(nt, c)) return 1;
         ok = run_gu(c, iters) && ok;
         ok = run_fused_gu(c,iters) && ok;
+        ok = run_full(c) && ok;
         for (int rows : {1, 2, 4}) for (int sw : {8, 16, 32}) ok = run_down(c, rows, sw, iters) && ok;
     }
     std::printf("TQ2_T SM86 sweep %s\n", ok ? "PASS" : "FAIL");

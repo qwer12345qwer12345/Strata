@@ -8,9 +8,19 @@ struct Tq2GpuHostStats {
     std::atomic<uint64_t> down_rows_launches{0}, down_rows_blocks{0}, down_rows_fallback_launches{0};
 };
 Tq2GpuHostStats g_tq2_gpu_host_stats;
-std::atomic<bool> g_tq2_gpu_gu_note{false}, g_tq2_gpu_down_note{false}, g_tq2_gpu_gu_fallback_note{false}, g_tq2_gpu_down_fallback_note{false};
+std::atomic<bool> g_tq2_gpu_gu_note{false}, g_tq2_gpu_down_note[6]{}, g_tq2_gpu_gu_fallback_note{false}, g_tq2_gpu_down_fallback_note{false};
 
 static_assert(sizeof(block_tq2_t) == 34, "Gyro-M TQ2_T block ABI must remain 34 bytes");
+static_assert(sizeof(block_q8_1)==36, "9-word broadcast layout");
+static_assert(640%32==0 && 2560%128==0, "all supported warp row tiles are full");
+// Source-level live-value budgets, NOT measured ptxas registers:
+// GU NC=1/2: 8/16 partials + 10 decoded + 5 activation + 8 decode
+// temporaries + 2/4 output + ~17 pointer/control = 50/60 words.
+// Down NC<=2: R=2/4 SW8 8/16 partials; SW16/32 4/8 partials;
+// one 5-word weight + <=10 activation + 8 decode + ~20 control
+// + ~4 reduction/store = 47/55 or 51/59 worst, depending on R/SW.
+// All kernels use launch_bounds(256,4); actual numRegs<=64 and
+// localSizeBytes==0 are independently checked before opt-in launches.
 
 struct Tq2ApplyInput {
     int q[4];
@@ -110,6 +120,8 @@ __global__ void __launch_bounds__(256, 4) tq2_gpu_gu_pair_kernel(
     if(blockIdx.y>=ng) return;
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<144,true>::value);
     const uint32_t* grid=stage_iq_grid<144,true>(s_grid_buf,threadIdx.x,256);
+    // Four active writer lanes per warp target distinct columns; the
+    // quantizer reads one full contiguous row per warp. No bank conflict.
     __shared__ float sh[2][32];
     const int sw=threadIdx.x>>3,t=threadIdx.x&7,warp=threadIdx.x>>5,lane=threadIdx.x&31;
     const int r=blockIdx.x*32+sw; // exact 640-row guard in host launcher
@@ -146,7 +158,7 @@ __global__ void __launch_bounds__(256, 4) tq2_gpu_gu_pair_kernel(
     }
 }
 
-// One TQ2_T down-row term, shared across R rows: decode R weight lanes, load the q8_1
+// One TQ2_T down-row term, shared across R rows: decode one row at a time, load the q8_1
 // fragment once per entry, and apply it to every valid row in the tile.
 template<int R, int NC, bool STAGE_GRID, bool ROUND_ADD = false>
 __device__ __forceinline__ void tq2_down_accum_term(
@@ -186,6 +198,10 @@ __global__ void __launch_bounds__(256, 4) tq2_gpu_down_rows_kernel(
     if (blockIdx.y >= ng) return;
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<144, STAGE_GRID>::value);
     const uint32_t* s_grid = stage_iq_grid<144, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
+    // 36B q8_1 = 9 words. For a fixed word i, t=0..7 addresses
+    // 9*(t/2)+4*(t&1)+1+i = 1,5,10,14,19,23,28,32 (+i).
+    // Distinct banks modulo 32, repeated subwarps read identical words
+    // (broadcast). The scale word is shared by each lane pair.
     constexpr int STAGE_N = 8, NC = 2;
     __shared__ __align__(16) uint32_t s_hq_buf[STAGE_N * 20 * 9];
     const int subwarp = threadIdx.x / SW;
@@ -341,7 +357,7 @@ bool tq2_gpu_common_ok() {
     return tq2_gpu_sm86() && !g_old_kernels && !g_no_sub16_gu && !split_off<144>() && g_stage_grid && (tq_sub8_on() || tq_stage_on());
 }
 bool tq2_gpu_gu_pair_ok(const NativeExpertLayout& L) {
-    return tq2_gpu_common_ok() && L.gu_type == 144 && L.d_type == 144 &&
+    return tq2_gpu_common_ok() && tq_sub8_on() && L.gu_type == 144 && L.d_type == 144 &&
            L.n_embd == 2560 && L.n_ff == 640 &&
            L.gu_row == 20 * sizeof(block_tq2_t) && L.d_row == 5 * sizeof(block_tq2_t) &&
            L.had_block == 0 && L.tail_off == 0 && !L.gu_nib;
