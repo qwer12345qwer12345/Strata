@@ -1,5 +1,6 @@
 #pragma once
 #include "strata/platform/cpu_relax.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
