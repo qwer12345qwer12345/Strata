@@ -164,7 +164,7 @@ struct NativeExpertTq2GpuKernelAttributes {
 };
 NativeExpertTq2GpuStats native_expert_tq2_gpu_stats() noexcept;
 void native_expert_tq2_gpu_reset_stats() noexcept;
-/// kernel: 0 baseline GU, 1 paired GU, 2 baseline down, 3 tuned down (rows/subwarp select the variant).
+/// kernel: 0 baseline GU, 1 fused paired GU, 2 baseline down, 3 tuned down, 4 raw diagnostic GU (rows/subwarp select the variant).
 bool native_expert_tq2_gpu_kernel_attributes(int kernel, int rows, int subwarp,
                                               NativeExpertTq2GpuKernelAttributes* out) noexcept;
 /// Benchmark-only direct launch for the R=1/2/4 x Subwarp=8/16/32 CUDA Graph sweep; bypasses env dispatch.
