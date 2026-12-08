@@ -16,7 +16,6 @@
 #include <mutex>
 #include <string>
 #include <vector>
-#include "strata/platform/cpu_relax.hpp"
 
 // The AVX2 / AVX-512 units (tq_avx2.cpp, tq_avx512.cpp) exist on x86-64 builds only; anything else (arm64: the Metal build)
 // runs the scalar kernel.
@@ -336,48 +335,9 @@ void tq_gu_rows(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, si
         }
 }
 
-bool tq_act_cache_prepare(TqActCache& cache, const void* const* act, int count, int n) {
-    cache.count = 0;
-    cache.n = 0;
-    if (act == nullptr || count <= 0 || n <= 0 || n > kTqMaxN || n % 32 != 0) return false;
-    for (int i = 0; i < count; ++i) {
-        if (act[i] == nullptr) { cache.count = 0; return false; }
-        int found = -1;
-        for (int j = 0; j < cache.count; ++j)
-            if (cache.source[j] == act[i]) { found = j; break; }
-        if (found >= 0) continue;
-        if (cache.count == kTqMaxTokens) { cache.count = 0; return false; }
-        const int slot = cache.count++;
-        cache.source[slot] = act[i];
-        cache.work[slot].next.store(0, std::memory_order_relaxed);
-        cache.work[slot].completed.store(0, std::memory_order_relaxed);
-    }
-    cache.n = n;
-    return cache.count > 0;
-}
-
-// Completion RMWs join all chunk writes. No token is read before the acquire observes completion.
-// Workers can contribute different chunks of even a single-token activation.
-static void ensure_tq_token(const TqActCache& cache, int slot) {
-    const int blocks = cache.n / 32;
-    constexpr int step = TqActCache::blocks_per_chunk;
-    const int chunks = (blocks + step - 1) / step;
-    auto& w = cache.work[slot];
-    if (w.completed.load(std::memory_order_acquire) == chunks) return;
-    for (;;) {
-        int k = w.next.load(std::memory_order_relaxed);
-        if (k >= chunks) break;
-        if (!w.next.compare_exchange_weak(k, k + 1, std::memory_order_relaxed)) continue;
-        const int first = k * step;
-        const int last = first + step < blocks ? first + step : blocks;
-        tq_detail::unpack_act_range(cache.source[slot], first, last, cache.items[slot]);
-        w.completed.fetch_add(1, std::memory_order_acq_rel);
-    }
-    while (w.completed.load(std::memory_order_acquire) != chunks) strata_cpu_pause();
-}
 bool tq_act_cache_build(TqActCache& cache, const void* const* act, int count, int n) {
     if (!tq_act_cache_prepare(cache, act, count, n)) return false;
-    for (int slot = 0; slot < cache.count; ++slot) ensure_tq_token(cache, slot);
+    for (int slot = 0; slot < cache.count; ++slot) tq_act_cache_ensure_token(cache, slot, tq_detail::unpack_act_range);
     return true;
 }
 
@@ -392,7 +352,7 @@ bool tq_gu_rows_cached(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_
         for (int j = 0; j < cache.count; ++j)
             if (cache.source[j] == act[t]) { found = j; break; }
         if (found < 0) return false;
-        ensure_tq_token(cache, found);
+        tq_act_cache_ensure_token(cache, found, tq_detail::unpack_act_range);
         ptr[t] = &cache.items[found];
     }
     ScopedActOverride override(ptr, n, nt);
