@@ -12,7 +12,8 @@ using namespace strata::kernels::cpu;
 using namespace strata::kernels::cpu::tq_detail;
 namespace {
 constexpr int K=kTqMaxTokens;
-constexpr std::array<TqDownKernel,3> modes{TqDownKernel::wide,TqDownKernel::pair,TqDownKernel::pair_v2};
+constexpr std::array<TqDownKernel,4> modes{TqDownKernel::wide,TqDownKernel::pair,TqDownKernel::pair_v2,TqDownKernel::down_nb5};
+constexpr std::array<TqDownKernel,3> bench_modes{TqDownKernel::wide,TqDownKernel::pair_v2,TqDownKernel::down_nb5};
 struct Outputs {
     std::vector<float> v;
     std::array<float*,K> p{};
@@ -70,13 +71,13 @@ bool master_off(){
 int parity(){
     Fixture probe(128,2,0,0,false);
     Outputs probeout(2),sentinel(2);
-    const bool direct=call(probe,TqDownKernel::pair_v2,1,0,2,probeout);
+    const bool direct=call(probe,TqDownKernel::down_nb5,1,0,2,probeout);
     if(master_off()&&direct)return 1;
     if(!direct&&!probeout.same(sentinel))return 1;
     if(!direct&&!master_off()){std::puts("SKIP: native AVX-VNNI/PAIR_V2 unavailable");return 77;}
-    int cases=0, native=0, fallback=0;
+    int cases=0, quad=0, unrolled=0, fallback=0;
     for(int n:{128,256,384,640,1024,2560,5120})
-    for(int nr:{7,8,9,2560,2561}){
+    for(int nr:{1,2,3,4,5,7,8,9,2559,2560,2561}){
         if(nr>9&&n!=640)continue;
         for(int pad:{0,3})for(int off:{0,1,31,63})for(bool edge:{false,true}){
             Fixture f(n,nr,pad,off,edge);
@@ -97,17 +98,19 @@ int parity(){
                     }
                 }
                 ++cases;
-                if(direct&&(nt<=4||nt==6)&&r1-r0>=2)++native;else ++fallback;
+                if(direct&&n==640&&f.rb==170&&nt<=2&&r1-r0>=4)++quad;
+                else if(direct&&n==640&&f.rb==170&&(nt==3||nt==4||nt==6)&&r1-r0>=2)++unrolled;
+                else ++fallback;
             }
         }
     }
     // Invalid/partial shapes must return false before touching output.
     for(int n:{0,127,129,kTqMaxN+128}){
         probeout.clear();
-        if(tq_rows_avx2_down(TqDownKernel::pair_v2,tq_state_table(),probe.w(),probe.rb,n,
+        if(tq_rows_avx2_down(TqDownKernel::down_nb5,tq_state_table(),probe.w(),probe.rb,n,
                              probe.a.data(),1,probeout.p.data(),0,2)||!probeout.same(sentinel))return 1;
     }
-    std::printf("Down scalar/public/WIDE/PAIR/PAIR_V2 memcmp PASS cases=%d failures=0 native_pair_cases=%d fallback_cases=%d\n",cases,native,fallback);
+    std::printf("Down scalar/public/WIDE/PAIR/PAIR_V2/DOWN_NB5 memcmp PASS cases=%d failures=0 quad_cases=%d unrolled_cases=%d fallback_cases=%d\n",cases,quad,unrolled,fallback);
     return 0;
 }
 int bench(){
@@ -118,24 +121,24 @@ int bench(){
     if(f.rb!=170)return 2;
     using Clock=std::chrono::steady_clock;
     constexpr int order[6][3]={{0,1,2},{1,2,0},{2,0,1},{2,1,0},{1,0,2},{0,2,1}};
-    for(int nt=1;nt<=K;++nt){
+    for(int nt:{1,2,3,4,6}){
         ref.clear();tq_rows_scalar(8,tq_state_table(),f.w(),f.rb,n,f.a.data(),nt,ref.p.data(),0,nr);
         for(int m=0;m<3;++m){
             o[m]->clear();
-            if(!call(f,modes[m],nt,0,nr,*o[m])){std::puts("SKIP: native AVX-VNNI required");return 77;}
+            if(!call(f,bench_modes[m],nt,0,nr,*o[m])){std::puts("SKIP: native AVX-VNNI required");return 77;}
             if(!ref.same(*o[m]))return 1;
         }
         double sec[3]={};
         for(int j=0;j<reps;++j)for(int k=0;k<3;++k){
             const int m=order[j%6][k];
             const auto start=Clock::now();
-            if(!call(f,modes[m],nt,0,nr,*o[m]))return 1;
+            if(!call(f,bench_modes[m],nt,0,nr,*o[m]))return 1;
             sec[m]+=std::chrono::duration<double>(Clock::now()-start).count();
         }
         for(auto* x:o)if(!ref.same(*x))return 1;
         const double blocks=(double)reps*nr*(n/128);
-        std::printf("nt=%d n=%d rows=%d stride=%zu reps=%d WIDE=%.3f PAIR=%.3f PAIR_V2=%.3f ns/block WIDE/PAIR=%.3fx WIDE/V2=%.3fx\n",
-                    nt,n,nr,f.rb,reps,sec[0]*1e9/blocks,sec[1]*1e9/blocks,sec[2]*1e9/blocks,sec[0]/sec[1],sec[0]/sec[2]);
+        std::printf("nt=%d n=%d rows=%d stride=%zu reps=%d WIDE=%.3f PAIR_V2=%.3f DOWN_NB5=%.3f ns/block WIDE/NB5=%.3fx V2/NB5=%.3fx\n",
+                    nt,n,nr,f.rb,reps,sec[0]*1e9/blocks,sec[1]*1e9/blocks,sec[2]*1e9/blocks,sec[0]/sec[2],sec[1]/sec[2]);
     }
     return 0;
 }
