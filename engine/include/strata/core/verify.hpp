@@ -24,6 +24,7 @@
 #include <cstdio>
 
 #include "strata/core/expert_source.hpp"
+#include "strata/core/p2_lookahead.hpp"
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/qsa_history_probe.hpp"
@@ -832,6 +833,15 @@ private:
     using FlagSet = strata::core::FlagRaise;
     FlagSet flag_sets_[2 * 160 * 2] = {};                         // host-function arguments, one per (step, group)
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
+    LookaheadSlots lookahead_slots_;
+    LookaheadHitGate lookahead_gate_;
+    void* lookahead_stage_ = nullptr;
+    size_t lookahead_stride_ = 0;
+    std::vector<cudaEvent_t> lookahead_events_;
+    bool lookahead_window_used_ = false, lookahead_failed_ = false;
+    bool lookahead_ready(int i);
+    static void lookahead_submit(void*, int64_t, int64_t, int32_t, const uint8_t*, size_t);
+    static unsigned long long lookahead_take(void*, int64_t, int32_t, size_t);
     static bool fetch_copyback(void* ctx, const uint8_t* const* src, uint8_t* const* dst, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).

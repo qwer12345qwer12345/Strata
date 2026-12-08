@@ -826,6 +826,9 @@ Verifier::~Verifier() {
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
+    // Existing copy-stream teardown fence also covers speculative copies.
+    for (auto ev : lookahead_events_) if (ev) cudaEventDestroy(ev);
+    if (lookahead_stage_) cudaFree(lookahead_stage_);
     if (side_) cudaStreamDestroy(side_);
     if (side2_) cudaStreamDestroy(side2_);
     for (cudaEvent_t e : {mfork_, mjoin_, pfork_, pjoin_})
@@ -1427,6 +1430,39 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: copy stream create failed";
         return false;
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (const char* env = std::getenv("STRATA_LOOKAHEAD_PREFETCH"); env && std::atoi(env) != 0) {
+        lookahead_stride_ = (size_t) strata::kernels::cpu::expert_layout().max_blob;
+        int slots = 128;
+        if (const char* v = std::getenv("STRATA_LOOKAHEAD_SLOTS")) slots = std::clamp(std::atoi(v), 1, 256);
+        double threshold = 0.35;
+        if (const char* v = std::getenv("STRATA_LOOKAHEAD_MIN_HIT_RATE")) {
+            char* end = nullptr;
+            const double x = std::strtod(v, &end);
+            if (end != v && *end == '\0' && x >= 0.0 && x <= 1.0) threshold = x;
+        }
+        int cooldown = 64;
+        if (const char* v = std::getenv("STRATA_LOOKAHEAD_COOLDOWN_STEPS"))
+            cooldown = std::clamp(std::atoi(v), 1, 4096);
+        lookahead_gate_.configure(threshold, (unsigned) cooldown);
+        lookahead_slots_.configure((size_t) slots);
+        lookahead_events_.resize((size_t) slots, nullptr);
+        bool ok = lookahead_stride_ != 0 && lookahead_stride_ <= SIZE_MAX / (size_t) slots &&
+                  cudaMalloc(&lookahead_stage_, (size_t) slots * lookahead_stride_) == cudaSuccess;
+        for (auto& ev : lookahead_events_) {
+            if (!ok) break;
+            ok = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
+        }
+        if (ok) {
+            sink_.lookahead_submit = &Verifier::lookahead_submit;
+            sink_.lookahead_take = &Verifier::lookahead_take;
+        } else {
+            lookahead_failed_ = true;
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "P2 lookahead: staging unavailable; using demand fetch only\n");
+        }
+    }
+#endif
     if (ext_stream_ != nullptr) cs_ = ext_stream_;   // set_stream (pipelined windows): the stage's shared stream
     else if (make_stream(&cs_, gp_mid) != cudaSuccess) cs_ = nullptr;
     if (cs_ == nullptr || make_stream(&sh_cs_, gp_lo) != cudaSuccess) {
@@ -4072,11 +4108,18 @@ static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const i
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
     if (sink_.fetch_pending_overwrite) std::abort(); // previous direct overwrite was not published
+    // An unsuccessful graph cannot certify retirement of any slot it may still read.
+    if (lookahead_window_used_ && !sink_.fetch_window_complete) lookahead_failed_ = true;
+    lookahead_window_used_ = false;
+    sink_.lookahead_step = sink_.lookahead_next_layer = -1;
+    sink_.spin_lookahead = false;
     sink_.fetch_window_active = sink_.fetch_overwrite_safe = sink_.fetch_window_complete = false;
     struct FetchWindowGuard {
         GpuPlanSink& sink;
         ~FetchWindowGuard() {
             sink.fetch_window_active = sink.fetch_overwrite_safe = false;
+            sink.lookahead_step = sink.lookahead_next_layer = -1;
+            sink.spin_lookahead = false;
             if (sink.fetch_pending_overwrite && !sink.fetch_window_complete) std::abort();
         }
     } fetch_guard{sink_};
@@ -4425,6 +4468,29 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         set_plan_slot(grp);
         sink_.fetch_overwrite_safe = sink_.fetch_window_active &&
             fetch_lifecycle.safe((size_t)(k / G), l);
+        static const bool spin_pf = [] {
+            const char* v = std::getenv("STRATA_CPU_SPIN_PREFETCH");
+            return v && std::atoi(v) != 0;
+        }();
+        // T is the token-window width, not the loop adapter's number of passes.
+        // No per-layer consumer event exists; claimed staging is held until the real window fence.
+        const bool lookahead_serial = lookahead_width(T, G) && sink_.fetch_window_active && sink_.pcie_mode == 2 &&
+            cvis == nullptr && next_ == nullptr && lb_ == 0 && le_ == g.n_layers &&
+            !batch_rec_ && !device_plan_ && !device_hits_active() && !ar_on() &&
+            !peer_autonomous_ && !mk_in_graph_;
+        sink_.lookahead_step = -1;
+        sink_.spin_lookahead = lookahead_serial && spin_pf;
+        if (lookahead_serial && ((sink_.lookahead_submit && !lookahead_failed_) || sink_.spin_lookahead)) {
+            sink_.lookahead_step = k;
+            sink_.lookahead_steps = steps;
+            sink_.lookahead_next_layer = k + 1 < steps ? run_plan[(size_t) (k + 1)].layer : -1;
+            if (sink_.lookahead_submit && !lookahead_failed_) {
+                lookahead_window_used_ = true;
+                lookahead_gate_.tick();
+                lookahead_slots_.advance(sink_.fetch_window_epoch, k, [this](int i) { return lookahead_ready(i); },
+                                         [this] { lookahead_gate_.record(false); });
+            }
+        }
         sink_.want_flag = (k == 0 && do_ple) ? 0u : want;
         sink_.peer_signals_flag = false;
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
@@ -4692,6 +4758,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     progress_at("decode");
     progress_beat();
     // Success only after the existing graph fence and all subsequent checks.
+    if (lookahead_window_used_) {
+        lookahead_slots_.finish(sink_.fetch_window_epoch, [this](int i) { return lookahead_ready(i); },
+                                [this] { lookahead_gate_.record(false); });
+        const auto& a = lookahead_gate_;
+        std::fprintf(stderr, "P2 lookahead cumulative: issued=%llu hits=%llu misses=%llu hit_rate=%.4f pauses=%llu suppressed=%llu resident_skips=%llu\n",
+                     (unsigned long long) a.issued, (unsigned long long) a.hits, (unsigned long long) a.misses,
+                     a.rate(), (unsigned long long) a.pauses, (unsigned long long) a.suppressed,
+                     (unsigned long long) sink_.lookahead_resident_skips);
+    }
     sink_.fetch_window_complete = true;
     return true;
 }
@@ -4750,6 +4825,8 @@ void Verifier::set_plan_slot(int grp) {
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.fetch_overwrite_safe = false; // only Verifier::run can arm a certified final visit
+    sink_.lookahead_step = sink_.lookahead_next_layer = -1;
+    sink_.spin_lookahead = false;
     sink_.device_hits_only = !last_batch_ && device_hits_active();
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
@@ -4780,6 +4857,46 @@ void Verifier::raise_flag_b_ordered(uint32_t want) {
         release_gpu_waits(5000);
         std::abort();
     }
+}
+
+bool Verifier::lookahead_ready(int i) {
+    const cudaError_t e = cudaEventQuery(lookahead_events_[i]);
+    if (e != cudaSuccess && e != cudaErrorNotReady) {
+        lookahead_failed_ = true;
+        (void) cudaGetLastError();
+    }
+    return e == cudaSuccess;
+}
+void Verifier::lookahead_submit(void* ctx, int64_t step, int64_t layer, int32_t expert,
+                                const uint8_t* src, size_t bytes) {
+    auto* v = static_cast<Verifier*>(ctx);
+    if (v->lookahead_failed_ || !src || !bytes || bytes > v->lookahead_stride_ ||
+        v->copy_used_ || v->sink_.lookahead_step < 0) return;
+    if (!v->lookahead_gate_.allow()) { ++v->lookahead_gate_.suppressed; return; }
+    // At most one outstanding H2D; never queue a backlog of speculative DMA.
+    if (v->lookahead_slots_.pending([v](int j) { return v->lookahead_ready(j); }) != 0 || v->lookahead_failed_) return;
+    const int i = v->lookahead_slots_.reserve({v->sink_.fetch_window_epoch, step, layer, expert, bytes});
+    if (i < 0) return;
+    auto* dst = static_cast<uint8_t*>(v->lookahead_stage_) + (size_t) i * v->lookahead_stride_;
+    // This stream is independent of the graph. Mode 2 uses no demand DMA on it.
+    // Do not set copy_used_ or publish flag B: a prediction must never become a graph wait.
+    if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, v->copy_) != cudaSuccess ||
+        cudaEventRecord(v->lookahead_events_[i], v->copy_) != cudaSuccess) {
+        v->lookahead_slots_.quarantine(i);
+        v->lookahead_failed_ = true;
+        (void) cudaGetLastError();
+        return;
+    }
+    ++v->lookahead_gate_.issued;
+}
+unsigned long long Verifier::lookahead_take(void* ctx, int64_t layer, int32_t expert, size_t bytes) {
+    auto* v = static_cast<Verifier*>(ctx);
+    if (v->lookahead_failed_ || v->sink_.lookahead_step < 0) return 0;
+    const int i = v->lookahead_slots_.take({v->sink_.fetch_window_epoch, v->sink_.lookahead_step, layer, expert, bytes},
+                                          [v](int j) { return v->lookahead_ready(j); });
+    if (i >= 0) v->lookahead_gate_.record(true);
+    return i < 0 ? 0 : (unsigned long long) (static_cast<uint8_t*>(v->lookahead_stage_) +
+                                                (size_t) i * v->lookahead_stride_);
 }
 
 // Plan v0.3 P6: the PCIe share by DMA.  The copy engine moves the blobs while the CPU computes its own share and the

@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/p2_lookahead.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -5754,7 +5755,32 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         auto* resident_file = d.fetch_resident ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         bool pick[kMaxWindowEntries];
-        if (fetch_on) {
+        static const bool nt_asymmetric = [] {
+            const char* v = std::getenv("STRATA_PCIE_NT_ASYMMETRIC");
+            return v && std::atoi(v) != 0;
+        }();
+        // Keep other ownership/transfer schemes and explicitly lossy tail skip on their original paths.
+        const bool asymmetric = nt_asymmetric && !P.device_hits_only && d.fs == nullptr &&
+                                d.peer == nullptr && d.remote_count == 0 && !d.fetch_resident && tail_rank == 0;
+        int nt_of[kMaxWindowEntries];
+        if (asymmetric) {
+            std::fill(nt_of, nt_of + n, 0);
+            for (int64_t i = 0; i < n; ++i) ++nt_of[first_of[i]];
+            PcieNtCandidate candidates[kMaxWindowEntries];
+            int nc = 0;
+            for (int q = 0; q < nd; ++q) {
+                pick[q] = false;
+                const int32_t e = ids[distinct[q]];
+                if (!skip_d[q] && e >= 0 && e < d.n_expert &&
+                    d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                    pcie_ok && d.src->pinned(d.layers, e)) {
+                    const float heat = use && std::isfinite(use[e]) ? use[e] : 0.0f;
+                    candidates[nc++] = {q, nt_of[distinct[q]], heat};
+                }
+            }
+            const int limit = (int) std::min<int64_t>(m, std::min<int64_t>(P.staging_cap, 64));
+            select_pcie_nt(candidates, nc, limit, 0, pick);
+        } else if (fetch_on) {
             int mq[kMaxWindowEntries], nm = 0;
             for (int q = 0; q < nd; ++q) {
                 pick[q] = false;
@@ -5791,7 +5817,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
-                    if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
+                    if (((asymmetric || fetch_on) ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
@@ -5805,6 +5831,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) kind[i] = kd;
+            if (asymmetric && e >= 0 && e < d.n_expert) {
+                if (kd == 1) d.pcie_nt_gpu.add(nt_of[i0]);
+                else if (kd == -1) d.pcie_nt_cpu.add(nt_of[i0]);
+            }
             if (kd != 0 || P.device_hits_only) continue;   // the VRAM groups first; skipped when planned on-device
             P.ptr[groups] = ptr;
             P.start[groups] = entries;
@@ -5816,12 +5846,29 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 }
             ++groups;
         }
+        static const bool nt_stats = [] {
+            const char* v = std::getenv("STRATA_PCIE_NT_STATS");
+            return v && std::atoi(v) != 0;
+        }();
+        if (asymmetric && nt_stats) {
+            std::fprintf(stderr, "pcie_nt cumulative: gpu experts=%llu mean_nt=%.3f singleton_fraction=%.3f cpu experts=%llu mean_nt=%.3f singleton_fraction=%.3f\n",
+                         (unsigned long long) d.pcie_nt_gpu.experts, d.pcie_nt_gpu.mean(), d.pcie_nt_gpu.singleton_fraction(),
+                         (unsigned long long) d.pcie_nt_cpu.experts, d.pcie_nt_cpu.mean(), d.pcie_nt_cpu.singleton_fraction());
+        }
         P.start[groups] = entries;
         const uint64_t bb = lay.blob_bytes(d.layers);
+        auto* inclusive = P.lookahead_step >= 0 && d.fetch_inclusive ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
+        const bool lookahead = P.lookahead_step >= 0 && inclusive && inclusive->inclusive_host_active() &&
+                               !d.fetch_resident && d.fs == nullptr && d.peer == nullptr &&
+                               d.remote_count == 0 && tail_rank == 0;
         for (int q = 0; q < fetches; ++q) {       // the PCIe groups: staging slot q, entries after the VRAM ones
             const int64_t i0 = pcie_i0[q];
             P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
                                  : P.staging + (unsigned long long) q * (unsigned long long) bb;
+            if (lookahead && P.lookahead_take && P.pcie_mode == 2) {
+                const auto preloaded = P.lookahead_take(P.ctx, d.layers, ids[i0], (size_t) bb);
+                if (preloaded) P.ptr2[q] = preloaded; // same bytes; existing graph copies to the original dst2/staging
+            }
             P.start2[q] = entries;
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) {
@@ -5837,6 +5884,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             (!(d.fetch_inclusive || d.fetch_dampener.enabled()) || P.fetch_overwrite_safe) &&
             (size_t) d.layers < d.fetch_avail.size())
             d.fetch_avail[(size_t) d.layers] = 1;
+        if (asymmetric && nt_stats && fetch_on) {
+            // Heat threshold alone is not admission: margin, dampener, and final visit still apply.
+            for (int q = 0; q < nd; ++q) {
+                const int64_t i = distinct[q];
+                const int32_t e = ids[i];
+                if (e < 0 || e >= d.n_expert || nt_of[i] != 1 || use[e] < d.fetch_min ||
+                    !d.src->pinned(d.layers, e)) continue;
+                if (kind[i] == -1) ++d.nt_hot_single_cpu;
+                else if (kind[i] == 1) ++d.nt_hot_single_pcie;
+            }
+        }
         if (fetch_on && fetches > 0) {
             // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert
             // of the layer that the window does not route (its slot is read by nothing until the next window)
@@ -5948,6 +6006,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     d.res_dirty_idx.push_back((int32_t)dst);
                 }
                 ++d.fetch_admitted;
+                if (asymmetric && nt_stats && nt_of[pcie_i0[a.pcie_q]] == 1)
+                    ++d.nt_hot_single_admitted;
                 ++d.fetch_diag.admitted;
                 d.fetch_dampener.admitted(dst, src);
                 if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) dst, a.slot);
@@ -5955,6 +6015,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = 0; i < n; ++i)
                 if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 0;
         }
+        if (asymmetric && nt_stats && fetch_on)
+            std::fprintf(stderr, "pcie_nt adaptive cumulative: hot_single_cpu=%llu hot_single_pcie=%llu hot_single_admitted=%llu\n",
+                         (unsigned long long) d.nt_hot_single_cpu, (unsigned long long) d.nt_hot_single_pcie,
+                         (unsigned long long) d.nt_hot_single_admitted);
         if (!P.device_hits_only) {
             P.start2[fetches] = entries;
             const bool peer_p2p_hit = d.peer != nullptr && d.peer->p2p() && P.hit_out_dev != nullptr && d.peer->direct_mode();
@@ -5970,6 +6034,66 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (P.publish) P.publish(P.ctx);
             pt("fetch", fetches);
             if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine, beside the CPU's work
+            if (lookahead) {
+                const std::array<int32_t, 4> empty{{-1, -1, -1, -1}};
+                if (d.lookahead_gpu_history.size() != (size_t) P.lookahead_steps) {
+                    d.lookahead_gpu_history.assign((size_t) P.lookahead_steps, empty);
+                    d.lookahead_cpu_history.assign((size_t) P.lookahead_steps, empty);
+                }
+                auto& gpu = d.lookahead_gpu_history[(size_t) P.lookahead_step];
+                auto& cpu = d.lookahead_cpu_history[(size_t) P.lookahead_step];
+                gpu = cpu = empty;
+                // Prediction ranking only: keep highest multiplicity, then heat, then original order.
+                // Do not change the accepted nt placement or actual GPU plan.
+                int multiplicity[kMaxWindowEntries] = {};
+                for (int64_t i = 0; i < n; ++i) ++multiplicity[first_of[i]];
+                auto top_history = [&](int lane, std::array<int32_t, 4>& out) {
+                    for (auto& dst : out) {
+                        int64_t best = -1;
+                        for (int j = 0; j < nd; ++j) {
+                            const int64_t i = distinct[j];
+                            const int32_t e = ids[i];
+                            if (kind[i] != lane || e < 0 || e >= d.n_expert ||
+                                std::find(out.begin(), out.end(), e) != out.end()) continue;
+                            if (best < 0 || multiplicity[i] > multiplicity[best] ||
+                                (multiplicity[i] == multiplicity[best] && use && use[e] > use[ids[best]])) best = i;
+                        }
+                        if (best < 0) break;
+                        dst = ids[best];
+                    }
+                };
+                top_history(1, gpu);
+                top_history(-1, cpu);
+                const uint8_t* warm[2] = {};
+                size_t warm_bytes = 0;
+                const int64_t next = P.lookahead_next_layer;
+                if (next >= 0 && P.lookahead_step + 1 < P.lookahead_steps) {
+                    const size_t ns = (size_t) (P.lookahead_step + 1);
+                    const size_t bytes = (size_t) lay.blob_bytes(next);
+                    const int32_t* row = d.host_res + (size_t) next * (size_t) d.n_expert;
+                    if (P.lookahead_submit && P.pcie_mode == 2 && d.src->pcie_layer(next)) {
+                        for (int32_t e : d.lookahead_gpu_history[ns]) {
+                            if (e < 0 || e >= d.n_expert) continue;
+                            // Read live residency, not the previous window's snapshot.
+                            if (!lookahead_cold(row, e, d.n_expert)) { ++P.lookahead_resident_skips; continue; }
+                            if (!inclusive->pinned(next, e)) continue;
+                            const uint8_t* b = inclusive->resident_blob(next, e);
+                            if (b) { P.lookahead_submit(P.ctx, P.lookahead_step + 1, next, e, b, bytes); break; }
+                        }
+                    }
+                    if (P.spin_lookahead) {
+                        int count = 0;
+                        for (int32_t e : d.lookahead_cpu_history[ns]) {
+                            if (!lookahead_cold(row, e, d.n_expert)) continue;
+                            const uint8_t* b = inclusive->resident_blob(next, e);
+                            if (b) warm[count++] = b;
+                            if (count == 2) break;
+                        }
+                        warm_bytes = bytes;
+                    }
+                }
+                if (P.spin_lookahead) d.pool->set_spin_prefetch(warm[0], warm[1], warm_bytes, P.lookahead_step == 0);
+            }
         }
     } else {
         for (int64_t i = 0; i < n; ++i) {

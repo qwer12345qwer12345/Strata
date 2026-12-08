@@ -1,5 +1,10 @@
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/core/p2_lookahead.hpp"
+#if defined(STRATA_NATIVE_EXPERTS) && (defined(__x86_64__) || defined(_M_X64))
+#include "strata/kernels/cpu/tq_cpu.hpp"
+#include <xmmintrin.h>
+#endif
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -828,6 +833,13 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     : tasks_(tasks), host_works_(host_works), affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     pinned_ = pin;
+#if defined(STRATA_NATIVE_EXPERTS) && (defined(__x86_64__) || defined(_M_X64))
+    if (const char* v = std::getenv("STRATA_CPU_SPIN_PREFETCH"); v && std::atoi(v) != 0) {
+        spin_enabled_ = true;
+        if (const char* lut = std::getenv("STRATA_CPU_SPIN_PREFETCH_LUT"); lut && std::atoi(lut) != 0)
+            spin_lut_ = reinterpret_cast<const uint8_t*>(tq_state_table()); // host initialization, before workers
+    }
+#endif
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
     if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
@@ -1100,6 +1112,9 @@ void ExpertPool::publish() {
 
 void ExpertPool::worker(int id) {
     uint32_t seen = 0;
+#if defined(STRATA_NATIVE_EXPERTS) && (defined(__x86_64__) || defined(_M_X64))
+    uint64_t warmed = 0;
+#endif
     // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction.  Counting only
     // on the RETURN from a drain leaves `parked_` at 0 until each worker has finished one batch, and the first
     // `run()` - which waits for `parked_ == n_` before publishing - then deadlocks.  It deadlocks on the very
@@ -1118,6 +1133,44 @@ void ExpertPool::worker(int id) {
         // After `kSpinBeforeSleep` with no work the worker sleeps instead (issue #4).  The clock is read once
         // every 1024 pauses, so the spin itself is unchanged.
         const auto parked_at = std::chrono::steady_clock::now();
+#if defined(STRATA_NATIVE_EXPERTS) && (defined(__x86_64__) || defined(_M_X64))
+        // At most one coherent prediction per park; at most two disjoint 64 KiB shards.
+        // A late publication may be noticed at the existing slow clock check, not every pause.
+        bool spin_done = false;
+        auto try_warm = [&] {
+            if (!spin_enabled_ || spin_done || spin_before_sleep_.count() <= 0 ||
+                epoch_.load(std::memory_order_acquire) != seen) return;
+            const uint64_t gen = spin_generation_.load(std::memory_order_seq_cst);
+            if ((gen & 1u) || gen == warmed) return;
+            const uint8_t* blobs[2] = {spin_blob_[0].load(std::memory_order_seq_cst),
+                                       spin_blob_[1].load(std::memory_order_seq_cst)};
+            const size_t bytes = spin_bytes_.load(std::memory_order_seq_cst);
+            const bool first_step = spin_lut_request_.load(std::memory_order_seq_cst);
+            if (spin_generation_.load(std::memory_order_seq_cst) != gen) return;
+            warmed = gen;
+            spin_done = true;
+            auto idle = [&] {
+                return epoch_.load(std::memory_order_acquire) == seen &&
+                       !stop_.load(std::memory_order_relaxed) &&
+                       spin_generation_.load(std::memory_order_acquire) == gen;
+            };
+            auto hint = [&](const uint8_t* blob, size_t mod, strata::core::PrefetchShard shard) {
+                if (!blob) return;
+                strata::core::bounded_spin_prefetch(shard.count, idle, [&](size_t off) {
+                    const size_t line = shard.first + off / 64;
+                    _mm_prefetch(reinterpret_cast<const char*>(blob + strata::core::prefetch_offset(line, mod)), _MM_HINT_T1);
+                });
+            };
+            for (const uint8_t* blob : blobs) {
+                if (!blob) continue;
+                const size_t mod = reinterpret_cast<uintptr_t>(blob) & 63u;
+                hint(blob, mod, strata::core::prefetch_shard(bytes, mod, (size_t) id, (size_t) n_, 1024));
+            }
+            if (spin_lut_)
+                hint(spin_lut_, 0, strata::core::lut_prefetch_shard(true, first_step, (size_t) id, (size_t) n_));
+        };
+        try_warm();
+#endif
         uint32_t spins = 0;
 #if defined(STRATA_POOL_WAITPKG)
         const uint64_t um = umwait_cycles();
@@ -1136,7 +1189,12 @@ void ExpertPool::worker(int id) {
                 strata_cpu_pause();
                 if ((++spins & 1023u) != 0) continue;
             }
-            if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_) continue;
+            if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_) {
+#if defined(STRATA_NATIVE_EXPERTS) && (defined(__x86_64__) || defined(_M_X64))
+                if (spin_enabled_ && !spin_done) try_warm();
+#endif
+                continue;
+            }
             std::unique_lock<std::mutex> lk(sleep_mu_);
             wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
             sleepers_.fetch_add(1, std::memory_order_seq_cst);
