@@ -1735,7 +1735,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                 dep_k_gu_ = (std::max)(1, (std::min)(gu_units, requested_gu));
                 if (guided) {
                     dep_k_gu_ = ReadyExpertDag::guided_parts(gu_units, requested_gu, nb);
-                    dep_k_dn_ = ReadyExpertDag::guided_parts((int) f.n_embd / 4, dep_k_dn_, nb);
+                    dep_k_dn_ = ReadyExpertDag::guided_parts((int) f.n_embd / 4, dep_k_dn_, nb, 3);
                     if (!ReadyExpertDag::build_guided_bounds(gu_units, dep_k_gu_, guided_gu_bounds_) ||
                         !ReadyExpertDag::build_guided_bounds((int) f.n_embd / 4, dep_k_dn_, guided_dn_bounds_))
                         std::abort();

@@ -47,10 +47,10 @@ public:
     }
 
     // Extra tail resolution is bounded by the existing per-phase capacity, never by worker affinity.
-    static int guided_parts(int units, int requested, int experts) noexcept {
+    static int guided_parts(int units, int requested, int experts, int factor = 2) noexcept {
         const int cap = 4096 / experts;
-        const int doubled = requested > cap / 2 ? cap : requested * 2;
-        return units < doubled ? units : doubled;
+        const int expanded = requested > cap / factor ? cap : requested * factor;
+        return units < expanded ? units : expanded;
     }
     // Build front-large / tail-small ranges once on the host. Every part is non-empty,
     // ranges are contiguous, and their sizes are monotonically non-increasing.

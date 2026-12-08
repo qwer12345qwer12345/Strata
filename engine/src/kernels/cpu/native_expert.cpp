@@ -938,6 +938,13 @@ bool native_gu_quant_rows(const NativeFmt& f, const uint8_t* blob, const void* c
     float* ff[MAXT];
     for (int t = 0; t < nt; ++t) ff[t] = tmp[t];
     const Tr q = traits(f.d_act);
+    // Fusion alone must not unpack again for each compact tile. This cache is
+    // task-local unless the independent layer-shared switch supplied a cache.
+    if (shared_tq_act == nullptr && tq_rows_own(f.gu_type)) {
+        thread_local TqActCache task_cache;
+        if (!tq_act_cache_build(task_cache, act, nt, (int) f.n_embd)) return false;
+        shared_tq_act = &task_cache;
+    }
     for (int first = r0; first < r1; first += tile) {
         const int count = (std::min)(tile, r1 - first);
         const uint8_t* rows = blob + (size_t) first * f.gu_row;

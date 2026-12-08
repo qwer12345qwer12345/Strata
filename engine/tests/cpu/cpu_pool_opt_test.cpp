@@ -79,16 +79,19 @@ void test_tq_shared_unpack() {
         for (int projection = 0; projection < 2; ++projection) {
             for (int r = 0; r < kTqRows; ++r) {
                 uint8_t* row = blob.data() + (size_t) projection * up_off + (size_t) r * row_bytes;
-                row[0] = 0x66;
-                row[1] = 0x2e;
-                for (size_t j = 2; j < row_bytes; ++j)
-                    row[j] = (uint8_t) (e * 31 + projection * 17 + r * 7 + (int) j * 3);
+                const size_t block_bytes = tq_block_bytes(type);
+                for (size_t b = 0; b < row_bytes; b += block_bytes) {
+                    row[b] = 0x66;
+                    row[b+1] = 0x2e;
+                    for (size_t j = 2; j < block_bytes; ++j)
+                        row[b+j] = (uint8_t) (e * 31 + projection * 17 + r * 7 + (int)(b+j) * 3);
+                }
             }
         }
     }
 
     const TqIsa isa = tq_isa();
-    auto compare_expert = [&](int e) {
+    auto compare_expert = [&](int e, int nt) {
         std::vector<float> reference((size_t) kTokens * kTqRows);
         std::vector<float> cached((size_t) kTokens * kTqRows);
         float* reference_ptrs[kTokens];
@@ -99,22 +102,22 @@ void test_tq_shared_unpack() {
         }
         const auto& blob = blobs[(size_t) e];
         tq_gu_rows(isa, type, blob.data(), row_bytes, up_off, kTqN, activations.data(),
-                   kTokens, reference_ptrs, 0, kTqRows);
+                   nt, reference_ptrs, 0, kTqRows);
         require(tq_gu_rows_cached(isa, type, blob.data(), row_bytes, up_off, kTqN, activations.data(),
-                                   kTokens, cache, cached_ptrs, 0, kTqRows),
+                                   nt, cache, cached_ptrs, 0, kTqRows),
                 "bind shared TQ cache for expert");
-        require(std::memcmp(reference.data(), cached.data(), reference.size() * sizeof(float)) == 0,
+        require(std::memcmp(reference.data(), cached.data(), (size_t) nt * kTqRows * sizeof(float)) == 0,
                 "shared-unpack SwiGLU output memcmp");
     };
-    for (int e = 0; e < kExperts; ++e) compare_expert(e);
+    for (int nt = 1; nt <= kTokens; ++nt)
+        for (int e = 0; e < kExperts; ++e) compare_expert(e, nt);
 
     require(tq_act_cache_prepare(cache, shared_inputs.data(), kTokens + 1, kTqN), "prepare lazy shared cache");
     std::vector<std::thread> workers;
     for (int w = 0; w < kThreads; ++w) {
         workers.emplace_back([&, w] {
-            for (int repeat = 0; repeat < 8; ++repeat)
-                for (int e = 0; e < kExperts; ++e)
-                    compare_expert((e + w) % kExperts);
+            for (int nt = 1; nt <= kTokens; ++nt)
+                compare_expert(w % kExperts, nt);
         });
     }
     for (auto& worker : workers) worker.join();
@@ -210,6 +213,44 @@ void test_fused_swiglu_q8_1() {
     std::puts("PASS fused-swiglu-q8_1: Q4_1 nt=1..8 x 640 rows, 10 block-aligned tiles, full-path vs fused memcmp; 24-thread stress");
 }
 
+// Production TQ2_T geometry: Q8_0 is required, never substitute Q8_1.
+void test_tq_fused_q8_0() {
+    NativeFmt f; std::string err;
+    require(native_fmt(144, 144, 2560, 640, f, err), "production TQ format");
+    require(f.gu_act == 8 && f.d_act == 8 && native_gu_q8_fusion_supported(f), "TQ Q8_0 eligibility");
+    std::vector<uint8_t> blob(f.bytes);
+    const size_t block = tq_block_bytes(144);
+    for (size_t b = 0; b < blob.size(); b += block) {
+        blob[b] = 0x66; blob[b+1] = 0x2e;
+        for (size_t j = 2; j < block; ++j) blob[b+j] = uint8_t((b+j)*13 + b/31);
+    }
+    std::array<std::vector<uint8_t>, 8> act;
+    std::array<const void*, 8> x{};
+    std::vector<float> input(2560);
+    for (int t = 0; t < 8; ++t) {
+        for (int i = 0; i < 2560; ++i) input[i] = float((i*17+t*11)%101-50)*0.03125f;
+        act[t].resize(f.act_bytes); native_quant_act(f,input.data(),act[t].data()); x[t]=act[t].data();
+    }
+    TqActCache cache;
+    require(tq_act_cache_prepare(cache,x.data(),8,2560), "TQ shared cache");
+    int bounds[11]{};
+    require(ReadyExpertDag::build_guided_bounds(20,10,bounds), "TQ fused bounds");
+    for (int nt=1;nt<=8;++nt) {
+        std::array<std::array<float,640>,8> ff{};
+        float* out[8]; void* dst[8];
+        std::vector<uint8_t> ref(8*f.h_bytes), got(8*f.h_bytes);
+        for (int t=0;t<nt;++t) {out[t]=ff[t].data();dst[t]=got.data()+t*f.h_bytes;}
+        native_gu_rows(f,blob.data(),x.data(),nt,out,0,640);
+        for (int t=0;t<nt;++t) native_quant_h(f,out[t],ref.data()+t*f.h_bytes);
+        for (bool shared : {false,true}) {
+            for (int i=0;i<10;++i)
+                require(native_gu_quant_rows(f,blob.data(),x.data(),nt,dst,bounds[i]*32,bounds[i+1]*32,
+                        NativeArithmetic::Default,shared?&cache:nullptr), "TQ compact fusion");
+            require(std::memcmp(ref.data(),got.data(),nt*f.h_bytes)==0, "TQ Q8_0 memcmp");
+        }
+    }
+    std::puts("PASS production geometry TQ2_T Q8_0 nt=1..8, shared off/on");
+}
 void test_guided_bounds() {
     for (int parts : {1, 2, 3, 5, 10, 16, 24}) {
         for (int rows : {parts, parts * 2, 640, 2560}) {
@@ -301,6 +342,7 @@ int main() {
     }
     test_tq_shared_unpack();
     test_fused_swiglu_q8_1();
+    test_tq_fused_q8_0();
     test_guided_bounds();
     test_ready_dag_tsan();
     std::puts("PASS cpu_pool_opt_test");

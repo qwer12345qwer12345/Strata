@@ -37,7 +37,7 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
         working-directory: engine
       - name: Build deterministic CPU pool test
-        run: cmake --build build/cpu-check-native --target cpu_pool_opt_test --parallel 2
+        run: cmake --build build/cpu-check-native --target cpu_pool_opt_test cpu_pool_sched_test --parallel 2
         working-directory: engine
       - name: Run 24-thread TSan stress and byte-parity checks
         env:

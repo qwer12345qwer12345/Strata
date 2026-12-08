@@ -5,11 +5,11 @@
 
 namespace strata::kernels::cpu {
 
-/// Read-only after construction: unique layer input activations unpacked once for all CPU experts.
+/// Each GU activation becomes read-only after cooperative chunk publication.
 struct TqActCache {
     const void* source[kTqMaxTokens] = {};
     mutable tq_detail::TqAct items[kTqMaxTokens];
-    // 16 Q8 blocks = 512 values = 16 complete scale cache lines' worth of values,
+    // 16 Q8 blocks = 512 values = 16 complete int16 cache lines,
     // and one complete 64-byte scale line. Each writer owns disjoint cache lines.
     struct alignas(64) Work {
         std::atomic<int> next{0};
