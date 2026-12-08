@@ -1,11 +1,188 @@
-# Gyro-M TQ2_T SM86: fused GU and multi-row Down
+# Gyro-M TQ2_T SM86: strict one-pass GU and Down
 
-Audit base: 07382b23468c5fe9aa2c899a63bce02ac9cde65c
-(prod/looped-gyro-m-opt). This is an experimental Draft, not a performance
-result. No nvcc, ptxas, RTX 3080 or Compute Sanitizer was available in the
-cloud. All resource/bit-exact/performance results remain acceptance gates.
+Base audit: 07382b23468c5fe9aa2c899a63bce02ac9cde65c.
+Branch: feat/p2-gpu-tq2-ampere. Draft PR #29.
 
-## Build / hard acceptance
+This revision removes every entry-pair/chunk loop that decodes a GU or Down
+weight row more than once. The 1.00x claim is asserted by benchmark counters
+incremented at the actual Split<144>::load sites. Counting instantiations
+are benchmark-only; production uses COUNT=false.
+
+## Hard invariants
+
+- Weight decode amplification is exactly 1.00x for every enabled NT, for
+  both GU matrices and for Down. No 2+2, 2+2+2, or other weight-redecode
+  tiling remains.
+- All new global kernels use __launch_bounds__(256,4).
+- Every optimized production launch checks actual function attributes:
+  numRegs <= 64 && localSizeBytes == 0. A failed check selects the existing
+  baseline kernel. The CUDA Graph test fails if the requested optimized
+  kernel falls back.
+- Baseline FP32 reduction trees are preserved. No single-accumulator
+  reassociation is used.
+- The Down CTA stages all activations for its entire NT capacity once in
+  shared memory, then reuses each decoded weight row across every entry.
+- No new explicit cuda*Synchronize call is introduced.
+
+## Baseline accumulator audit: why GU has four partial sums
+
+The production baseline row_dot_160_sub8 in iq_kernels.cu uses
+float p[4][NC]: four independent FP32 partial sums for each matrix and
+entry. The loops visit the 20 TQ2_T block/lane terms in baseline order,
+then combine (p0+p2)+(p1+p3) before the 8-lane XOR reduction (4,2,1).
+This is the same tree as the baseline 32-lane row sum.
+
+Therefore:
+- one matrix / one entry = 4 FP32 partial accumulators per lane;
+- paired Gate+Up / one entry = 8;
+- paired Gate+Up / two entries = 16.
+
+Compressing this to one or two accumulators changes FP32 association and
+cannot be advertised as bit-exact. The sequential kernel reuses the same
+four partial accumulators for Gate and then Up, so both matrices are still
+decoded once and the exact per-matrix tree is retained.
+
+## GU: paired short groups, one-pass sequential wide groups
+
+A CTA owns 32 output columns (32 8-lane subwarps). For NT=1/2 it uses the
+paired Gate/Up helper: one weight decode per matrix, one Q8_1 fragment
+shared by both applications, register SwiGLU, shared transpose, then the
+existing q8_1_store. For NT>=3 it completes all Gate rows first, stores
+gate[entry][column] in shared memory, then completes all Up rows using the
+same four partial accumulators. It applies SwiGLU in the register result
+and overwrites the 1KiB shared tile before Q8_1 output. There is no FP32
+Gate/Up/hidden global round trip.
+
+The capacity template can also serve groups smaller than the batch
+capacity: actual group NT<=2 takes the paired branch; actual NT>=3 takes
+the sequential branch. The mixed capacity kernel's maximum source live
+budget is 60 words because the paired short-group branch is present; the
+sequential branch itself uses 51.
+
+| NT | Executed path for an NT-sized group | GU weight decode amplification | Sequential live / kernel max budget (32-bit regs/thread) | Static SMEM |
+|---:|---|---:|---:|---:|
+| 1 | Paired Gate+Up | **1.00x** | 50 / 50 | 4,224 B |
+| 2 | Paired Gate+Up | **1.00x** | 60 / 60 | 4,352 B |
+| 3 | One-pass sequential Gate → Up | **1.00x** | 51 / 60 | 4,480 B |
+| 4 | One-pass sequential Gate → Up | **1.00x** | 51 / 60 | 4,608 B |
+| 6 | One-pass sequential Gate → Up | **1.00x** | 51 / 60 | 4,864 B |
+| 8 | One-pass sequential Gate → Up | **1.00x** | 51 / 60 | 5,120 B |
+
+The budget is an explicit source live-value allocation, not a compiler
+register report. Runtime function attributes remain the hard gate.
+
+GU counter assertion per expert group:
+nt * 2 matrices * 640 rows * 20 TQ2_T blocks weight loads.
+The test increments this counter only on lane t=0 at each actual
+Split<144>::load invocation. It asserts equality, not a host-side estimate.
+Raw-GU diagnostics use the same one-pass schedule but write FP32 Gate/Up
+for comparison; the production fused path writes only Q8_1.
+
+## Down: full-NT shared activation, one weight decode per row
+
+The old NC=2 entry-pair loop decoded each Down row once per pair:
+ceil(nt/2) weight passes. It is removed.
+
+The new kernel:
+1. cooperatively stages all nt * 20 * 36 bytes of Q8_1 input once;
+2. decodes one Down weight row/K block once;
+3. applies that weight to every entry in a serial c loop, keeping only one
+   five-word Q8_1 fragment live;
+4. maintains the exact FP32 partial sums for each output row and entry.
+
+For every enabled (NT,R,SW) combination the weight amplification is 1.00x.
+R controls rows per subwarp; SW controls how K terms are partitioned across
+8-lane banks. Neither causes a second weight decode.
+
+The accumulator count differs by SW:
+- SW8 preserves s, s16, and s8 as three simultaneous partials per
+  row/entry. s24 is RN-added into s8; final order is
+  RN(RN(s,s16), RN(s8,s24)).
+- SW16 partitions the two 8-lane banks: bank0 forms RN(s,s16), bank1
+  forms RN(s8,s24), then bank0 RN-adds the two partials.
+- SW32 partitions those four partials across four 8-lane banks and combines
+  them in the same order. SW16/32 therefore need one accumulator per
+  row/entry/lane, while SW8 needs three.
+
+Source budget:
+SW8: 3*R*NT + 34 registers/thread;
+SW16/32: R*NT + 34.
+The fixed 34-word allowance is decoded weight 5 + one Q8_1 fragment 5 +
+decode temporaries 8 + address/control 12 + reduction/store 4.
+Only shapes at or below 64 are compiled into the dispatch matrix. Unsupported
+shapes are rejected before launch; they do not silently run a re-decode
+variant.
+
+### Complete Down NT × R × SW matrix
+
+Each enabled cell shows weight amplification / source regs / static SMEM.
+Every disabled cell is deliberately absent from production dispatch.
+
+| R / SW | NT=1 | NT=2 | NT=3 | NT=4 | NT=6 | NT=8 |
+|---|---|---|---|---|---|---|
+| R2 / SW8 | 1.00x / 40 / 4,816 B | 1.00x / 46 / 5,536 B | 1.00x / 52 / 6,256 B | 1.00x / 58 / 6,976 B | **DISABLED (70 regs)** | **DISABLED (82 regs)** |
+| R2 / SW16 | 1.00x / 36 / 4,816 B | 1.00x / 38 / 5,536 B | 1.00x / 40 / 6,256 B | 1.00x / 42 / 6,976 B | 1.00x / 46 / 8,416 B | 1.00x / 50 / 9,856 B |
+| R2 / SW32 | 1.00x / 36 / 4,816 B | 1.00x / 38 / 5,536 B | 1.00x / 40 / 6,256 B | 1.00x / 42 / 6,976 B | 1.00x / 46 / 8,416 B | 1.00x / 50 / 9,856 B |
+| R4 / SW8 | 1.00x / 46 / 4,816 B | 1.00x / 58 / 5,536 B | **DISABLED (70 regs)** | **DISABLED (82 regs)** | **DISABLED (106 regs)** | **DISABLED (130 regs)** |
+| R4 / SW16 | 1.00x / 38 / 4,816 B | 1.00x / 42 / 5,536 B | 1.00x / 46 / 6,256 B | 1.00x / 50 / 6,976 B | 1.00x / 58 / 8,416 B | **DISABLED (66 regs)** |
+| R4 / SW32 | 1.00x / 38 / 4,816 B | 1.00x / 42 / 5,536 B | 1.00x / 46 / 6,256 B | 1.00x / 50 / 6,976 B | 1.00x / 58 / 8,416 B | **DISABLED (66 regs)** |
+
+The static SMEM formula is 4096B LUT + NT*20*36B Q8_1.
+NT=8 stages 5,760 B of activations and uses 9,856 B total. The R2/SW16
+or R2/SW32 path is retained at NT=8; R4/NT8 and R2/SW8/NT8 are rejected.
+R4/SW8 is retained only through NT=2; R2/SW8 only through NT=4.
+
+Down counter assertion per expert group:
+2560 output rows * 5 TQ2_T K blocks weight loads, independent of NT, R and
+SW. The counter is incremented at the actual Split<144>::load site by one
+lane per 8-lane bank. The benchmark asserts exactly 12,800 loads for one
+expert group. The two-group offset test asserts 25,600.
+
+## TQ2_T storage and coalescing
+
+- Weight block size is 34 B. A 16-byte vector cast is invalid for arbitrary
+  block offsets. All new kernels reuse Split<144>::load and the baseline
+  8-lane mapping; no new unaligned vector access is added.
+- The 2-byte trellis fields advance with a 34-byte stride, so consecutive
+  blocks alternate alignment modulo 16/32. The 8-lane accesses retain the
+  same sector footprint as the baseline. Entry pairing is gone; no weight
+  transaction is repeated to save activation reads.
+- The LUT remains the baseline 4,096 B staged codebook. Random hash indices
+  can still conflict; no unsupported zero-LUT-conflict claim is made.
+- Shared Q8_1 uses 9 words per block. For one fixed word, the 8-lane
+  activation offsets are 1,5,10,14,19,23,28,32 modulo 32, which are
+  distinct banks. The paired lane reads of each scale are broadcasts.
+  SW16/32 retain the same 8-lane bank layout.
+- All new static shared-memory values are shown in the two matrices above.
+  Verify actual bank transactions and LUT conflicts with Nsight Compute.
+
+## Production dispatch and tests
+
+- GU: STRATA_TQ2_GPU_GU_PAIR=1 enables the fused path. cap_entries selects
+  the smallest NT capacity in {1,2,3,4,6,8}; larger capacities fall back.
+  Actual group NT<=2 takes the paired branch; wider groups use sequential
+  Gate then Up.
+- Down: STRATA_TQ2_GPU_DOWN_ROWS=2|4 and
+  STRATA_TQ2_GPU_DOWN_SUBWARP=8|16|32. The runtime shape/resource gate
+  rejects all matrix cells marked disabled.
+- Counting is off by default. The benchmark enables a COUNT=true kernel
+  instantiation to count actual weight-load/decode sites, validates exact
+  output and 1.00x counts, then disables counting and times the production
+  COUNT=false graph. The counters are not on the production hot path.
+- tq2_ampere_bench --scan tests nt=1,2,3,4,6,8: raw GU element parity,
+  fused Q8_1 byte parity, full expert parity, all enabled Down shapes,
+  explicit disabled-shape refusal, nonzero entry offsets, two group strides,
+  permuted routing and untouched output sentinels. It prints numRegs,
+  localSizeBytes, sharedSizeBytes, CUDA Graph microseconds, max_abs_diff,
+  relative_rms and exact decode counters. Every optimized path requires
+  both numerical errors to be exactly zero.
+- CMake registers tq2_ampere_parity for CMAKE_CUDA_ARCHITECTURES=86.
+
+## Local RTX 3080 acceptance
+
+Cloud did not run nvcc/ptxas and has no RTX 3080 or Compute Sanitizer.
+The static budgets above are not ptxas reports and do not prove zero spill.
+Do not merge or enable production switches until the following pass locally:
 
 ~~~sh
 cmake -S engine -B build-tq2-sm86 \
@@ -16,193 +193,14 @@ cmake -S engine -B build-tq2-sm86 \
 cmake --build build-tq2-sm86 --target tq2_ampere_bench -j 2>&1 | tee tq2-ptxas.log
 ctest --test-dir build-tq2-sm86 -R tq2_ampere_parity --output-on-failure
 build-tq2-sm86/tq2_ampere_bench --scan | tee tq2-sm86-scan.log
-compute-sanitizer --tool memcheck --error-exitcode 1 build-tq2-sm86/tq2_ampere_bench --check
-compute-sanitizer --tool racecheck --error-exitcode 1 build-tq2-sm86/tq2_ampere_bench --check
-compute-sanitizer --tool synccheck --error-exitcode 1 build-tq2-sm86/tq2_ampere_bench --check
+for tool in memcheck racecheck synccheck; do
+  compute-sanitizer --tool "$tool" --error-exitcode 1 \
+    build-tq2-sm86/tq2_ampere_bench --check
+done
 ~~~
 
-Check every new kernel's ptxas entry for 0 stack frame / 0 spill stores /
-0 spill loads; runtime must report numRegs <=64 and localSizeBytes ==0.
-The executable exits nonzero if any requested variant fails resources,
-dispatch counters, or numerical parity. No SM86 is an explicit CTest skip
-(exit 77), not a pass. Scan output records microseconds and actual function
-attributes; choose the fastest passing shape per nt, not the fastest failure.
-
-## Dispatch audit: production 07382b234
-
-TQ2_T = GGML type 144; qk=128, ipb=8, step=4; weight block=34 B.
-GU K=2560 has 20 blocks/160 calls, 640 rows each for gate and up.
-Down K=640 has 5 blocks/40 calls, 2560 rows. Baseline default SM86
-(tq_sub8_on(), split enabled, old kernels off, grouped v1 off):
-
-| nt | GU template / entry chunks | Down template / entry chunks |
-|---:|---|---|
-| 1 | native_gu_multi_kernel<144,true,true>, 1 | native_down_multi_kernel<144,true,true>, 1 |
-| 2 | same, 2 | same, 2 |
-| 3 | same, 3 | same, 3 |
-| 4 | same, 4 | same, 4 |
-| 6 | same, 4+2 | same, 4+2 |
-| 8 | same, 4+4 | same, 4+4 |
-
-GU: 256 threads, 8-lane subwarp, 32 rows/CTA, 40 CTAs/group,
-4 KiB staged LUT. Down: 256 threads, 8-lane subwarp, 32 rows/chunk,
-default four row chunks/CTA (20 CTAs/group); 4096+2880=6976 B source
-static shared. Exact registers and compiler-reported shared/local storage
-must be measured using cudaFuncGetAttributes. The old
-STRATA_TQ_AMPERE_ROWS symbol is absent from this baseline iq_kernels.cu.
-If tq_sub8_on() is disabled, GU may take full-warp multi paths; if
-split is disabled, native per-entry paths. These are not the measured
-default reference.
-
-## Paired GU + register SwiGLU + CTA Q8_1
-
-launch_gu itself does not fuse SwiGLU. native_expert_grouped calls
-swiglu_q8_1_entries_kernel after GU writes FP32 gate/up, unless a distinct
-fused path runs. launch_gu_swiglu requires 80 dots (16-lane), excludes
-Gyro-M's 160 dots. The new opt-in intercepts the grouped production
-GU stage before that legacy branch; phase 0 and phase 1 write Q8_1 only.
-Phase 3 is a separate raw GU diagnostic instantiation, not a production
-global-memory round trip.
-
-256 threads = 32 subwarps of 8 lanes; a CTA owns 32 consecutive hidden
-columns. Each subwarp interleaves gate/up weight decode and shares q8_1
-activation fragments. The exact baseline 4x5 partial sum tree and XOR
-4,2,1 reduction are retained. Each selected sub-lane computes
-__fmul_rn(g/(1+__expf(-g)),u) in registers. Shared sh[2][32] transposes
-the 32 hidden values to a full warp; q8_1_store uses the same warp lane
-order, max, sum and finite quantizer as baseline. No cross-CTA dependency;
-two CTA barriers protect the tile. Writes to sh are to different banks;
-reads are contiguous. 4096+256=4352 B source static shared for fused GU
-(the compiler may elide sh for raw GU). No FP32 GU or H is written in
-the fused path. Scratch ABI is unchanged.
-
-nt=1/2 -> 1/2, nt=3 -> 2+1, nt=4 -> 2+2, nt=6 -> 2+2+2.
-nt>6 -> per-entry separate baseline row dots within the same CTA followed
-by fused Q8_1, explicitly counted as fallback entries. This does not
-claim to time the original baseline kernel for nt>6. Splitting nt=4/6
-trades repeated weight decode/load instructions for a bounded live set;
-no claim of speedup until measured.
-
-## Down
-
-CTA cooperatively copies up to 8 entries (5760 B) into shared once per
-expert tile, then computes in entry pairs; all nt in the scan fit one
-copy. The 4-entry input is 2880 B (2.8125 KiB), not 2.6 KiB. Baseline
-already stages up to four entries. New source shared=4096+5760=9856 B.
-Each subwarp owns R contiguous output rows. The one decoded weight lane
-is kept live per row and the two q8_1 fragments are reused across R.
-SW8 has two partial accumulators per row/entry; SW16 splits those between
-two banks; SW32 splits four partial groups and combines in baseline order.
-The explicit RN additions prevent contraction across baseline's separate
-partial sums. Actual numerical equivalence must be tested.
-
-| R | SW | rows/CTA | row CTAs/group |
-|---:|---:|---:|---:|
-| 1 | 8 | 32 | 80 |
-| 1 | 16 | 16 | 160 |
-| 1 | 32 | 8 | 320 |
-| 2 | 8 | 64 | 40 |
-| 2 | 16 | 32 | 80 |
-| 2 | 32 | 16 | 160 |
-| 4 | 8 | 128 | 20 |
-| 4 | 16 | 64 | 40 |
-| 4 | 32 | 32 | 80 |
-
-R=1 is benchmark-only; R=2/4 runs the real environment dispatch. All
-supported row tiles divide 2560, and GU tiles divide 640 exactly; no
-partial warp in these shapes. Other layouts are explicitly refused.
-A separate arbitrary-tail kernel is not provided. The boundary regression checks every output column, poisoned untouched destination row, two groups striding over one grid row, nonzero first entry, permuted token/output routing, and explicit rejection of 2559/639 tail shapes. The two groups reuse the same synthetic blob, not distinct production expert weights.
-
-## Register design (32-bit words, estimates, not a ptxas report)
-
-All new global functions use __launch_bounds__(256,4). GA102 has 65536
-32-bit registers and at most 48 resident warps; 4x256 threads at 64
-registers = 65536 (32 warps, 66.7% occupancy). Actual allocation
-granularity, shared, and hardware scheduler constraints may reduce it.
-
-| GU nt | entry tile | accum | decoded G/U | activation | decode temporaries | result | addr/control | estimated total |
-|---:|---|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 1 | 8 | 10 | 5 | 8 | 2 | 17 | 50 |
-| 2 | 2 | 16 | 10 | 5 | 8 | 4 | 17 | 60 |
-| 3 | 2+1 | 16 | 10 | 5 | 8 | 4 | 17 | 60 |
-| 4 | 2+2 | 16 | 10 | 5 | 8 | 4 | 17 | 60 |
-| 6 | 2+2+2 | 16 | 10 | 5 | 8 | 4 | 17 | 60 |
-
-| Down R | SW | partial accum | decoded | activation | decode temps | addr/control | reduction/store | estimated total |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 2 | 8 | 8 | 5 | 10 | 8 | 20 | 4 | 55 |
-| 2 | 16 | 4 | 5 | 10 | 8 | 20 | 4 | 51 |
-| 2 | 32 | 4 | 5 | 10 | 8 | 20 | 4 | 51 |
-| 4 | 8 | 16 | 5 | 10 | 8 | 20 | 4 | 63 |
-| 4 | 16 | 8 | 5 | 10 | 8 | 20 | 4 | 55 |
-| 4 | 32 | 8 | 5 | 10 | 8 | 20 | 4 | 55 |
-
-These are explicit source live-value budget allocations, not a proof of
-compiler liveness or register allocation. The compiler may overlap or
-extend lifetimes and spill to obey launch bounds. Actual loaded function
-attributes gate every experimental production launch (per device and
-instantiation, cached per host thread); exceeding 64 or nonzero
-localSizeBytes visibly falls back. Benchmark preflight prints rejected
-attributes and fails rather than timing a fallback as the tuned variant.
-No unconditional claim of zero spill before ptxas/SM86 validation.
-
-## Storage and bank audit
-
-Split<144> derives from SplitTq<144>; tq_load<144> uses tq_states4:
-two aligned 16-bit loads per lane from qs16 (4-byte stride between lanes),
-one preceding circular byte from qs, and a 16-bit block scale. A 34-byte
-block advances by 2 modulo 32/16; no 16-byte vector cast is valid at
-all blocks. An 8-lane 2-byte load instruction spans 30 bytes; depending
-on start offset that footprint touches one or two 32-byte sectors. The
-scale is broadcast within the subwarp; previous-byte loads wrap at
-lane 0. GU rows are 680 B apart, Down rows 170 B apart, so different
-row subwarps generally issue disjoint sectors. New kernels reuse the
-same decoder and same 8-lane weight mapping rather than issuing
-misaligned vector loads. Wider Down subwarps use 8-lane banks, with
-different K blocks selected per bank. Entry pairing can repeat the
-same transactions across entry tiles; no claim of lower total DRAM
-transactions without profiling. L1/L2 reuse is hardware-dependent.
-
-The LUT is the same 2048 x uint16_t table, 4096 B, staged cooperatively
-in 32-bit words. Hash selects arbitrary 16-bit entries, so distinct
-addresses mapping to one bank can conflict. Zero LUT conflict cannot
-be guaranteed; no added LUT layout or replication is used. The new
-activation broadcast (not random LUT traffic) is provably conflict-free
-for each scalar shared load under this mapping: for fixed K term and
-entry, q8_1 has 9 words and t=0..7 reads word offsets
-1,5,10,14,19,23,28,32 plus a common word index i (0..3).
-Modulo 32 these are distinct. Repeated subwarp addresses are broadcasts.
-The scale offsets 0,9,18,27 are distinct and repeated per pair.
-SW16/32 execute the bank-specific term branches separately; within each
-branch the same mapping holds. Cooperative staging writes contiguous
-32-bit words. Check actual shared load transactions and LUT conflicts
-with Nsight Compute on SM86; source analysis is not a SASS measurement.
-
-## Interface reconciliation
-
-| Baseline path / anchors | Feature contract |
-|---|---|
-| engine/src/kernels/cuda/iq_kernels.cu:710–795, 910, 1649–1660 | Reuse 34B ABI, Fmt<144>, TqLane, Split<144>, dp4a, scale and LUT. |
-| iq_kernels.cu:1706–1759,1887–1915 | Preserve reference FP32 partial sum tree; compare exact outputs. |
-| iq_kernels.cu:1998–2057,2154–2205,2426–2486 | Reuse grid staging; GU uses 8-lane pair, Down 8/16/32 banks. |
-| iq_kernels.cu:3070–3116,3126–3193,4574–4618 | Reuse q8_1_store and rounded SwiGLU; legacy 80-dot fusion not eligible. |
-| iq_kernels.cu:3726–3771,4542–4570,4623–4636 | Preserve baseline branches; opt-ins guard actual device, shape, staging, split, resources. |
-| iq_kernels.cu:5877–5879,7085–7410 | Scratch layout and entry/group/stride signatures unchanged; fused GU writes hq at 3*fa. |
-| engine/include/strata/kernels/iq_kernels.hpp:44–89,150–153 | NativeExpertLayout unchanged; additive resource/telemetry/benchmark launch APIs only. |
-| engine/third_party/ggml/ggml-common-tq.h:18–23 | uint16 scale + 32 bytes, sizeof 34; checked by static_assert. |
-| engine/include/strata/quant/strata-quant-common.h | q8_1 36B; GGML_COMMON_DECL_CPP for host benchmark. |
-| engine/src/kernels/cuda/tq2_ampere.cuh | New kernels and host resource guard; no host APIs in device bodies. |
-| engine/src/kernels/tq2_ampere_bench.cpp | Fixed seed, raw GU parity, byte-exact fused hq, isolated Down and full grouped phase-0 composition. Poison outputs before correctness launches; nonzero-offset/strided group regression and invalid-shape refusal. |
-| engine/CMakeLists.txt:829–831 | CUDA benchmark follows existing GPU target link/include contract and CTest registration. |
-
-Zero additional explicit cuda*Synchronize calls; the single preexisting
-cudaStreamSynchronize in iq_kernels.cu remains. Benchmark waits on
-event completion using cudaEventQuery outside timed graphs, then copies
-outputs. Stats read/reset use synchronous symbol copies outside capture
-and timing; these are not production launch synchronization.
-
-Runtime defaults: STRATA_TQ2_GPU_GU_PAIR=0, STRATA_TQ2_GPU_DOWN_ROWS=0,
-STRATA_TQ2_GPU_DOWN_SUBWARP=8. GU=1 and Down=2/4 are independent.
-Do not enable either switch in production or increase pcie_share until
-SM86 compile, ptxas, parity, sanitizer and realistic multi-expert/PCIe
-end-to-end benchmarks pass.
+Acceptance requires ptxas 0 stack frame / 0 spill stores / 0 spill loads
+for every enabled production instantiation, runtime numRegs<=64,
+localSizeBytes==0, exact parity, exact 1.00x counters, and clean
+memcheck/racecheck/synccheck. A missing SM86 returns CTest skip code 77,
+not PASS. Real end-to-end speedup and PCIe/VRAM impact remain unmeasured.
