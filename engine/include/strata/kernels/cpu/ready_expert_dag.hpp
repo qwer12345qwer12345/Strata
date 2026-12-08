@@ -23,21 +23,24 @@ public:
     // Called only by the host between epochs, after all participants returned.
     void reset(int experts, int gu, int down, int groups,
                std::chrono::microseconds spin = std::chrono::milliseconds(20), bool fused_quant = false,
-               int down_tail = 0, int tail_experts = 0) {
+               int down_tail = 0, int tail_experts = 0, int down_mid = 0, int mid_experts = 0) {
         const int quant_tasks = fused_quant ? 0 : 1;
         if (down_tail <= 0) down_tail = down;
-        if (tail_experts < 0 || tail_experts > experts ||
-            experts < 0 || experts > max_experts || gu <= 0 || down <= 0 || down_tail <= 0 ||
+        if (down_mid <= 0) down_mid = down;
+        if (tail_experts < 0 || mid_experts < 0 || tail_experts + mid_experts > experts ||
+            experts < 0 || experts > max_experts || gu <= 0 || down <= 0 || down_tail <= 0 || down_mid <= 0 ||
             groups < 1 || groups > max_groups)
             throw std::length_error("ready DAG invalid geometry");
-        const int max_down = (std::max)(down, down_tail);
+        const int max_down = (std::max)(down, (std::max)(down_mid, down_tail));
         const int64_t slots = int64_t(experts) * (int64_t(gu) + quant_tasks + max_down);
         const int tail_count = (std::min)(experts, tail_experts);
+        const int mid_count = (std::min)(experts - tail_count, mid_experts);
         const int64_t tasks = int64_t(experts) * (int64_t(gu) + quant_tasks) +
-                              int64_t(experts - tail_count) * down + int64_t(tail_count) * down_tail;
+                              int64_t(experts - tail_count - mid_count) * down +
+                              int64_t(mid_count) * down_mid + int64_t(tail_count) * down_tail;
         if (slots > capacity) throw std::length_error("ready DAG capacity exceeded");
-        groups_ = groups; gu_ = gu; down_ = down; down_tail_ = down_tail; max_down_ = max_down;
-        tail_experts_ = tail_count; fused_quant_ = fused_quant;
+        groups_ = groups; gu_ = gu; down_ = down; down_mid_ = down_mid; down_tail_ = down_tail; max_down_ = max_down;
+        tail_experts_ = tail_count; mid_experts_ = mid_count; fused_quant_ = fused_quant;
         stride_ = gu + quant_tasks + max_down;
         spin_ = spin;
         gu_experts_left_.store(experts, std::memory_order_relaxed);
@@ -121,7 +124,8 @@ public:
         // acq_rel RMW chain joins ALL GU producers, not just the last writer.
         if (task.kind == Kind::Gu && left_[task.expert].count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             const int rem = gu_experts_left_.fetch_sub(1, std::memory_order_acq_rel);
-            const int parts = rem <= tail_experts_ ? down_tail_ : down_;
+            const int parts = rem <= tail_experts_ ? down_tail_
+                              : (rem <= tail_experts_ + mid_experts_ ? down_mid_ : down_);
             down_parts_[(size_t)task.expert].parts = parts;
             if (fused_quant_) publish_down(base, parts);
             else push(task.expert % groups_, base+gu_, base+gu_);
@@ -177,7 +181,8 @@ private:
     alignas(64) std::atomic<int> gu_experts_left_{0};
     alignas(64) std::atomic<int> remaining_{0};
     alignas(64) std::atomic<uint32_t> event_{0};
-    int groups_ = 1, gu_ = 0, down_ = 0, down_tail_ = 0, max_down_ = 0, tail_experts_ = 0, stride_ = 0;
+    int groups_ = 1, gu_ = 0, down_ = 0, down_mid_ = 0, down_tail_ = 0, max_down_ = 0;
+    int mid_experts_ = 0, tail_experts_ = 0, stride_ = 0;
     bool fused_quant_ = false;
     std::chrono::microseconds spin_{20000};
 };
