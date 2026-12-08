@@ -411,10 +411,10 @@ bool run_offset_stride() {
     K::native_expert_tq2_gpu_set_decode_counting(false);
     bool sentinel=true;
     for(int j=0;j<H;++j) {
-        uint32_t x,y; std::memcpy(&x,&a[4*H+j],sizeof(x)); std::memcpy(&y,&b[4*H+j],sizeof(y));
+        uint32_t x,y; std::memcpy(&x,&a[j],sizeof(x)); std::memcpy(&y,&b[j],sizeof(y));
         sentinel=sentinel&&x==0xffffffffu&&y==0xffffffffu;
     }
-    for(int row=0;row<8;++row) if(row!=4) for(int j=0;j<H;++j) {
+    for(int row=0;row<8;++row) if(row!=0) for(int j=0;j<H;++j) {
         va.push_back(a[(size_t)row*H+j]); vb.push_back(b[(size_t)row*H+j]);
     }
     const Err err=compare(va,vb);
