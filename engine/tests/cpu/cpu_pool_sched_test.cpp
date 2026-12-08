@@ -31,18 +31,18 @@ const char* strategy_name(Strategy s) {
 
 struct Plan {
     Strategy strategy;
-    int gu = 0, down_early = 0, down_tail = 0, tail_experts = 0;
-    std::vector<int> g, d_early, d_tail;
+    int gu = 0, down_early = 0, down_mid = 0, down_tail = 0, mid_experts = 0, tail_experts = 0;
+    std::vector<int> g, d_early, d_mid, d_tail;
 
     Plan(int experts, Strategy s, bool fused) : strategy(s) {
         const int requested = (57 + experts - 1) / experts; // production phase_tasks: 3 * 19
         if (s == Strategy::Uniform) {
             gu = requested;
             down_early = requested;
-            down_tail = requested;
+            down_mid = down_tail = requested;
             g.resize((size_t)gu + 1);
             d_early.resize((size_t)down_early + 1);
-            d_tail = d_early;
+            d_mid = d_tail = d_early;
             for (int p = 0; p <= gu; ++p)
                 g[(size_t)p] = fused ? (20 * p / gu) * 32 : 640 * p / gu;
             for (int p = 0; p <= down_early; ++p)
@@ -50,27 +50,31 @@ struct Plan {
         } else if (s == Strategy::OldGuided) {
             gu = ReadyExpertDag::guided_parts(20, requested, experts, 2);
             down_early = ReadyExpertDag::guided_parts(640, requested, experts, 3);
-            down_tail = down_early;
+            down_mid = down_tail = down_early;
             g.resize((size_t)gu + 1);
             d_early.resize((size_t)down_early + 1);
-            d_tail = d_early;
+            d_mid = d_tail = d_early;
             check(ReadyExpertDag::build_guided_bounds(20, gu, g.data()));
             check(ReadyExpertDag::build_guided_bounds(640, down_early, d_early.data()));
             for (int& x : g) x *= 32;
             for (int& x : d_early) x *= 4;
             d_tail = d_early;
         } else {
-            gu = ReadyExpertDag::guided_parts_ratio(20, requested, experts, 5, 4);
+            gu = requested;
             down_early = requested;
-            down_tail = 40; // exactly 64 rows per tail task (16 x 4-row quanta)
+            down_mid = 16; // one transition expert: 160 rows/task
+            down_tail = 32; // final two experts: 80 rows/task, all 4-row aligned
+            mid_experts = experts > 2 ? 1 : 0;
             tail_experts = (std::min)(2, experts);
             g.resize((size_t)gu + 1);
             d_early.resize((size_t)down_early + 1);
+            d_mid.resize((size_t)down_mid + 1);
             d_tail.resize((size_t)down_tail + 1);
             check(ReadyExpertDag::build_guided_bounds(20, gu, g.data()));
             check(ReadyExpertDag::build_guided_bounds(640, down_early, d_early.data()));
             for (int& x : g) x *= 32;
             for (int& x : d_early) x *= 4;
+            for (int p = 0; p <= down_mid; ++p) d_mid[(size_t)p] = 2560 * p / down_mid;
             for (int p = 0; p <= down_tail; ++p) d_tail[(size_t)p] = 2560 * p / down_tail;
         }
         check(g.front() == 0 && g.back() == 640);
@@ -80,15 +84,18 @@ struct Plan {
 
     int gu_rows(int part) const { return g[(size_t)part + 1] - g[(size_t)part]; }
     int down_rows(int part, int parts) const {
-        const auto& bounds = (strategy == Strategy::LayerTail && parts == down_tail) ? d_tail : d_early;
+        const auto& bounds = (strategy == Strategy::LayerTail && parts == down_tail) ? d_tail :
+                             (strategy == Strategy::LayerTail && parts == down_mid) ? d_mid : d_early;
         return bounds[(size_t)part + 1] - bounds[(size_t)part];
     }
     int down_start(int part, int parts) const {
-        const auto& bounds = (strategy == Strategy::LayerTail && parts == down_tail) ? d_tail : d_early;
+        const auto& bounds = (strategy == Strategy::LayerTail && parts == down_tail) ? d_tail :
+                             (strategy == Strategy::LayerTail && parts == down_mid) ? d_mid : d_early;
         return bounds[(size_t)part];
     }
     int down_end(int part, int parts) const {
-        const auto& bounds = (strategy == Strategy::LayerTail && parts == down_tail) ? d_tail : d_early;
+        const auto& bounds = (strategy == Strategy::LayerTail && parts == down_tail) ? d_tail :
+                             (strategy == Strategy::LayerTail && parts == down_mid) ? d_mid : d_early;
         return bounds[(size_t)part + 1];
     }
 };
@@ -168,8 +175,9 @@ Result simulate(int experts, unsigned seed, Strategy strategy, bool fused) {
         idle.push_back(ev.worker);
         if (ev.task.kind == Kind::Gu && --gu_left[(size_t)ev.task.expert] == 0) {
             const int rem_before = rem_experts--;
-            const int parts = strategy == Strategy::LayerTail && rem_before <= plan.tail_experts
-                                  ? plan.down_tail : plan.down_early;
+            const int parts = strategy != Strategy::LayerTail ? plan.down_early :
+                (rem_before <= plan.tail_experts ? plan.down_tail :
+                 (rem_before <= plan.tail_experts + plan.mid_experts ? plan.down_mid : plan.down_early));
             if (fused) push_down(ev.task.expert, parts);
             else ready.push_back({Kind::Quant,ev.task.expert,0});
             down_parts[(size_t)ev.task.expert] = parts;
@@ -178,7 +186,8 @@ Result simulate(int experts, unsigned seed, Strategy strategy, bool fused) {
         }
     }
     const int expected = experts * (plan.gu + (fused ? 0 : 1)) +
-        (experts - plan.tail_experts) * plan.down_early + plan.tail_experts * plan.down_tail;
+        (experts - plan.tail_experts - plan.mid_experts) * plan.down_early +
+        plan.mid_experts * plan.down_mid + plan.tail_experts * plan.down_tail;
     check(claims == expected);
     return {now, claims, contention};
 }
@@ -209,7 +218,8 @@ void simulation() {
 
 void dag_stress() {
     constexpr int workers = 24, epochs = 200, experts = 10;
-    constexpr int gu_parts = 8, down_early = 6, down_tail = 40, tail_experts = 2;
+    constexpr int gu_parts = 6, down_early = 6, down_mid = 16, down_tail = 32;
+    constexpr int mid_experts = 1, tail_experts = 2;
     ReadyExpertDag dag;
     std::barrier start(workers + 1), finish(workers + 1);
     std::array<std::array<int,640>,experts> ff{};
@@ -222,11 +232,13 @@ void dag_stress() {
     bool fused = false;
     int gu_bounds[gu_parts + 1]{};
     int early_bounds[down_early + 1]{};
+    int mid_bounds[down_mid + 1]{};
     int tail_bounds[down_tail + 1]{};
     check(ReadyExpertDag::build_guided_bounds(20,gu_parts,gu_bounds));
     check(ReadyExpertDag::build_guided_bounds(640,down_early,early_bounds));
     for (int& x : gu_bounds) x *= 32;
     for (int& x : early_bounds) x *= 4;
+    for (int p = 0; p <= down_mid; ++p) mid_bounds[p] = 2560*p/down_mid;
     for (int p = 0; p <= down_tail; ++p) tail_bounds[p] = 2560*p/down_tail;
 
     std::vector<std::thread> team;
@@ -254,7 +266,8 @@ void dag_stress() {
                         for (int r = 0; r < 640; ++r)
                             if (ff[(size_t)task.expert][(size_t)r] != epoch_value + r)
                                 errors.fetch_add(1,std::memory_order_relaxed);
-                        const int* bounds = tail ? tail_bounds : early_bounds;
+                        const int* bounds = tail ? tail_bounds :
+                            (parts == down_mid ? mid_bounds : early_bounds);
                         for (int r = bounds[task.part]; r < bounds[task.part+1]; ++r)
                             out[(size_t)task.expert][(size_t)r] = epoch_value + r;
                     }
@@ -274,11 +287,13 @@ void dag_stress() {
         for (auto& x : out) x.fill(0);
         quant.fill(0);
         tail_flag.fill(0);
-        dag.reset(experts,gu_parts,down_early,1,std::chrono::microseconds(0),fused,down_tail,tail_experts);
+        dag.reset(experts,gu_parts,down_early,1,std::chrono::microseconds(0),fused,
+                  down_tail,tail_experts,down_mid,mid_experts);
         start.arrive_and_wait();
         finish.arrive_and_wait();
         const int expected = experts*(gu_parts+(fused?0:1)) +
-                             (experts-tail_experts)*down_early + tail_experts*down_tail;
+            (experts-tail_experts-mid_experts)*down_early +
+            mid_experts*down_mid + tail_experts*down_tail;
         expected_total += (uint64_t)expected;
         int tail_count = 0;
         for (int e = 0; e < experts; ++e) {
@@ -292,8 +307,8 @@ void dag_stress() {
     for (auto& t : team) t.join();
     check(errors.load() == 0);
     check(processed.load() == expected_total);
-    std::printf("PASS 24-thread ReadyExpertDag: %d epochs, %llu exact tasks, fused/unfused, exactly %d layer-tail experts/epoch\n",
-                epochs,(unsigned long long)processed.load(),tail_experts);
+    std::printf("PASS 24-thread ReadyExpertDag: %d epochs, %llu exact tasks, fused/unfused, %d transition + %d final-tail experts/epoch\n",
+                epochs,(unsigned long long)processed.load(),mid_experts,tail_experts);
 }
 }
 
