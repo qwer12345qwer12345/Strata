@@ -18,7 +18,7 @@ static_assert(640%32==0 && 2560%128==0, "all supported warp row tiles are full")
 // temporaries + 2/4 output + ~17 pointer/control = 50/60 words.
 // Down NC<=2: R=2/4 SW8 8/16 partials; SW16/32 4/8 partials;
 // one 5-word weight + <=10 activation + 8 decode + ~20 control
-// + ~4 reduction/store = 47/55 or 51/59 worst, depending on R/SW.
+// + ~4 reduction/store = 55/63 (SW8) or 51/55 (SW16/32).
 // All kernels use launch_bounds(256,4); actual numRegs<=64 and
 // localSizeBytes==0 are independently checked before opt-in launches.
 

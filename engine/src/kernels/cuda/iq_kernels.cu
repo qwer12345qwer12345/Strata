@@ -7454,6 +7454,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     if (g_exp_phase != 2 && !gs_done) {
 #endif
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (g_exp_phase==3 && L.gu_type==144 && tq2_gpu_gu_pair_mode()!=0 &&
+        !(tq2_gpu_gu_pair_mode()==1 && tq2_gpu_gu_pair_ok(L) &&
+          tq2_gpu_resource_ok<tq2_gpu_gu_pair_kernel<false>>())) {
+        g_tq2_gpu_host_stats.gu_pair_fallback_launches.fetch_add(1,std::memory_order_relaxed);
+        if(!g_tq2_gpu_gu_fallback_note.exchange(true,std::memory_order_relaxed))
+            std::fprintf(stderr,"strata tq2-gpu: raw diagnostic request rejected; baseline selected\n");
+    }
+#endif
 #if STRATA_EXP_LAYOUTS
     const bool lds_gu = !nib_layout(L) && (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
     if (lds_gu) {
@@ -7491,7 +7500,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     else
 #endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-    if (g_exp_phase==3 && L.gu_type==144 && tq2_gpu_gu_pair_mode()!=0 && tq2_gpu_gu_pair_mode()==1 &&
+    if (g_exp_phase==3 && L.gu_type==144 && tq2_gpu_gu_pair_mode()==1 &&
         tq2_gpu_gu_pair_ok(L) && tq2_gpu_resource_ok<tq2_gpu_gu_pair_kernel<false>>()) {
         const dim3 grid((unsigned)(L.n_ff/32),(unsigned)gy);
         tq2_gpu_gu_pair_kernel<false><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,X,L,gate,up,nullptr);

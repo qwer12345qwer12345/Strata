@@ -111,7 +111,7 @@ partial sums. Actual numerical equivalence must be tested.
 R=1 is benchmark-only; R=2/4 runs the real environment dispatch. All
 supported row tiles divide 2560, and GU tiles divide 640 exactly; no
 partial warp in these shapes. Other layouts are explicitly refused.
-A separate arbitrary-tail kernel is not provided.
+A separate arbitrary-tail kernel is not provided. The boundary regression checks every output column, poisoned untouched destination row, two groups striding over one grid row, nonzero first entry, permuted token/output routing, and explicit rejection of 2559/639 tail shapes. The two groups reuse the same synthetic blob, not distinct production expert weights.
 
 ## Register design (32-bit words, estimates, not a ptxas report)
 
@@ -192,7 +192,7 @@ with Nsight Compute on SM86; source analysis is not a SASS measurement.
 | engine/third_party/ggml/ggml-common-tq.h:18–23 | uint16 scale + 32 bytes, sizeof 34; checked by static_assert. |
 | engine/include/strata/quant/strata-quant-common.h | q8_1 36B; GGML_COMMON_DECL_CPP for host benchmark. |
 | engine/src/kernels/cuda/tq2_ampere.cuh | New kernels and host resource guard; no host APIs in device bodies. |
-| engine/src/kernels/tq2_ampere_bench.cpp | Fixed seed, raw GU parity, byte-exact fused hq, isolated Down and full grouped phase-0 composition. Poison outputs before correctness launches. |
+| engine/src/kernels/tq2_ampere_bench.cpp | Fixed seed, raw GU parity, byte-exact fused hq, isolated Down and full grouped phase-0 composition. Poison outputs before correctness launches; nonzero-offset/strided group regression and invalid-shape refusal. |
 | engine/CMakeLists.txt:829–831 | CUDA benchmark follows existing GPU target link/include contract and CTest registration. |
 
 Zero additional explicit cuda*Synchronize calls; the single preexisting

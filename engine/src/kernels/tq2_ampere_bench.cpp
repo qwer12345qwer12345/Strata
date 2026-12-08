@@ -39,7 +39,7 @@ struct Graph {
     ~Graph() { if (exec) (void) cudaGraphExecDestroy(exec); if (graph) (void) cudaGraphDestroy(graph); }
 };
 struct Case {
-    int nt = 0;
+    int nt = 0, groups = 1, grid_groups = 1;
     K::NativeExpertLayout L{};
     size_t scratch_bytes = 0, fa = 0;
     void* blob = nullptr;
@@ -117,7 +117,7 @@ bool capture(Case& c, int phase, Graph& g) {
     K::native_expert_set_mode(-1, phase);
     if (!cuda_ok(cudaStreamBeginCapture(c.stream, cudaStreamCaptureModeGlobal), "begin capture")) return false;
     K::native_expert_grouped(c.L, c.grp_ptr, c.grp_start, c.n_groups, c.ent_dst, c.ent_tok,
-                             1, c.nt, c.xq, c.scratch, c.out, c.stream, 1);
+                             c.groups, c.nt, c.xq, c.scratch, c.out, c.stream, c.grid_groups);
     if (!cuda_ok(cudaStreamEndCapture(c.stream, &g.graph), "end capture")) return false;
     return cuda_ok(cudaGraphInstantiate(&g.exec, g.graph, nullptr, nullptr, 0), "graph instantiate");
 }
@@ -370,6 +370,59 @@ bool run_full(Case& c) {
         c.nt,err.max_abs,err.relative_rms,pass?"PASS":"FAIL");
     return pass;
 }
+// Exercise nonzero entry base, group stride (one grid row, two expert groups),
+// permuted routing, first/last output columns, and explicit shape refusal.
+bool run_offset_stride() {
+    Case c;
+    if(!make_case(8,c)||!wait_stream(c)) return false;
+    if(!cuda_ok(cudaFree(c.grp_ptr),"free old pointers")) return false;
+    c.grp_ptr=nullptr;
+    if(!cuda_ok(cudaFree(c.grp_start),"free old starts")) return false;
+    c.grp_start=nullptr;
+    if(!alloc_device(&c.grp_ptr,2*sizeof(unsigned long long),"group pointers")||
+       !alloc_device(&c.grp_start,3*sizeof(int32_t),"group starts")) return false;
+    c.groups=2; c.grid_groups=1;
+    const unsigned long long addr=reinterpret_cast<unsigned long long>(c.blob);
+    const unsigned long long ptrs[2]={addr,addr};
+    const int32_t starts[3]={1,4,8}, groups=2;
+    const int32_t toks[8]={0,7,6,5,4,3,2,1};
+    const int32_t dst[8]={0,7,6,5,4,3,2,1};
+    if(!cuda_ok(cudaMemcpy(c.grp_ptr,ptrs,sizeof(ptrs),cudaMemcpyHostToDevice),"group pointers")||
+       !cuda_ok(cudaMemcpy(c.grp_start,starts,sizeof(starts),cudaMemcpyHostToDevice),"group starts")||
+       !cuda_ok(cudaMemcpy(c.n_groups,&groups,sizeof(groups),cudaMemcpyHostToDevice),"group count")||
+       !cuda_ok(cudaMemcpy(c.ent_tok,toks,sizeof(toks),cudaMemcpyHostToDevice),"permuted tokens")||
+       !cuda_ok(cudaMemcpy(c.ent_dst,dst,sizeof(dst),cudaMemcpyHostToDevice),"permuted output")) return false;
+    const size_t bytes=(size_t)c.nt*H*sizeof(float);
+    std::vector<float> a((size_t)c.nt*H),b(a.size());
+    Graph base,opt;
+    set_env("STRATA_TQ2_GPU_GU_PAIR","0"); set_env("STRATA_TQ2_GPU_DOWN_ROWS","0");
+    if(!poison(c,c.out,bytes)||!capture(c,0,base)||!launch(base,c)||!wait_stream(c)||
+       !cuda_ok(cudaMemcpy(a.data(),c.out,bytes,cudaMemcpyDeviceToHost),"offset base")) return false;
+    set_env("STRATA_TQ2_GPU_GU_PAIR","1"); set_env("STRATA_TQ2_GPU_DOWN_ROWS","4");
+    set_env("STRATA_TQ2_GPU_DOWN_SUBWARP","32");
+    K::native_expert_tq2_gpu_reset_stats();
+    if(!poison(c,c.out,bytes)||!capture(c,0,opt)||!launch(opt,c)||!wait_stream(c)||
+       !cuda_ok(cudaMemcpy(b.data(),c.out,bytes,cudaMemcpyDeviceToHost),"offset opt")) return false;
+    bool sentinel=true;
+    for(int j=0;j<H;++j) {
+        uint32_t x,y;
+        std::memcpy(&x,&a[j],sizeof(x)); std::memcpy(&y,&b[j],sizeof(y));
+        sentinel=sentinel && x==0xffffffffu && y==0xffffffffu;
+    }
+    const auto err=compare(std::vector<float>(a.begin()+H,a.end()),std::vector<float>(b.begin()+H,b.end()));
+    const auto st=K::native_expert_tq2_gpu_stats();
+    K::NativeExpertLayout bad=c.L; bad.n_embd=2559;
+    const bool refused_h=!K::native_expert_tq2_gpu_bench_launch_down_rows(4,32,1,c.grp_ptr,c.grp_start,c.n_groups,c.ent_dst,c.hq,bad,c.out,c.stream);
+    bad=c.L; bad.n_ff=639;
+    const bool refused_f=!K::native_expert_tq2_gpu_bench_launch_down_rows(4,32,1,c.grp_ptr,c.grp_start,c.n_groups,c.ent_dst,c.hq,bad,c.out,c.stream);
+    const bool pass=sentinel && refused_h && refused_f && err.max_abs==0.0 && err.relative_rms==0.0 &&
+        st.gu_pair_launches==1 && st.down_rows_launches==1 &&
+        st.gu_pair_fallback_launches==0 && st.down_rows_fallback_launches==0 &&
+        st.gu_pair_entries==7 && st.gu_pair_fallback_entries==0 && st.down_rows_entries==7;
+    std::printf("OFFSET_STRIDE max_abs_diff=%.9g relative_rms=%.9g sentinel=%d shape_refused=%d %s\n",
+        err.max_abs,err.relative_rms,(int)sentinel,(int)(refused_h&&refused_f),pass?"PASS":"FAIL");
+    return pass;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -398,6 +451,7 @@ int main(int argc, char** argv) {
         ok = run_full(c) && ok;
         for (int rows : {1, 2, 4}) for (int sw : {8, 16, 32}) ok = run_down(c, rows, sw, iters) && ok;
     }
+    ok = run_offset_stride() && ok;
     std::printf("TQ2_T SM86 sweep %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
