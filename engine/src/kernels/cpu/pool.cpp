@@ -1758,7 +1758,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                 }
                 ready_->reset(nb, dep_k_gu_, dep_k_dn_, 1, spin_before_sleep_, ready_fused_quant_,
                               dep_k_dn_tail_, dep_k_dn_tail_ > 0 ? (std::min)(2, nb) : 0,
-                              dep_k_dn_mid_, nb > 2 ? 1 : 0);
+                              dep_k_dn_mid_, guided && nb > 2 ? 1 : 0);
                 const auto a = std::chrono::steady_clock::now();
                 run_phase(10, n_ + (ready_host_ ? 1 : 0));
                 const auto b = std::chrono::steady_clock::now();
