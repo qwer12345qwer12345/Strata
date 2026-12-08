@@ -225,7 +225,7 @@ void dag_stress() {
     std::array<std::array<int,640>,experts> ff{};
     std::array<std::array<int,2560>,experts> out{};
     std::array<int,experts> quant{};
-    std::array<int,experts> tail_flag{};
+    std::array<int,experts> tail_flag{}, mid_flag{};
     std::atomic<int> errors{0};
     std::atomic<uint64_t> processed{0};
     int epoch_value = 0;
@@ -259,7 +259,10 @@ void dag_stress() {
                     } else {
                         const int parts = dag.down_parts(task.expert);
                         const bool tail = parts == down_tail;
-                        if (task.part == 0) tail_flag[(size_t)task.expert] = tail ? 1 : 0;
+                        if (task.part == 0) {
+                            tail_flag[(size_t)task.expert] = tail ? 1 : 0;
+                            mid_flag[(size_t)task.expert] = parts == down_mid ? 1 : 0;
+                        }
                         if (task.part >= parts) errors.fetch_add(1,std::memory_order_relaxed);
                         if (!fused && quant[(size_t)task.expert] != epoch_value)
                             errors.fetch_add(1,std::memory_order_relaxed);
@@ -287,6 +290,7 @@ void dag_stress() {
         for (auto& x : out) x.fill(0);
         quant.fill(0);
         tail_flag.fill(0);
+        mid_flag.fill(0);
         dag.reset(experts,gu_parts,down_early,1,std::chrono::microseconds(0),fused,
                   down_tail,tail_experts,down_mid,mid_experts);
         start.arrive_and_wait();
@@ -295,14 +299,16 @@ void dag_stress() {
             (experts-tail_experts-mid_experts)*down_early +
             mid_experts*down_mid + tail_experts*down_tail;
         expected_total += (uint64_t)expected;
-        int tail_count = 0;
+        int tail_count = 0, mid_count = 0;
         for (int e = 0; e < experts; ++e) {
             tail_count += tail_flag[(size_t)e];
+            mid_count += mid_flag[(size_t)e];
             for (int r = 0; r < 2560; ++r)
                 if (out[(size_t)e][(size_t)r] != epoch_value + r)
                     errors.fetch_add(1,std::memory_order_relaxed);
         }
-        if (tail_count != tail_experts) errors.fetch_add(1,std::memory_order_relaxed);
+        if (tail_count != tail_experts || mid_count != mid_experts)
+            errors.fetch_add(1,std::memory_order_relaxed);
     }
     for (auto& t : team) t.join();
     check(errors.load() == 0);
