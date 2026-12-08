@@ -1526,7 +1526,8 @@ void ExpertPool::dep_task(int i, int diagnostic_worker, bool ready, int ready_ex
     const int h = (int) f.n_embd;
     const bool guided = ready && guided_slice_on_ && f.n_ff % 32 == 0 && h % 64 == 0;
     const bool tail = guided && dep_k_dn_tail_ > 0 && down_parts == dep_k_dn_tail_;
-    const int* bounds = tail ? guided_dn_tail_bounds_ : guided_dn_bounds_;
+    const bool mid = guided && dep_k_dn_mid_ > 0 && down_parts == dep_k_dn_mid_;
+    const int* bounds = tail ? guided_dn_tail_bounds_ : (mid ? guided_dn_mid_bounds_ : guided_dn_bounds_);
     const int r0 = guided ? 4 * bounds[(size_t) p]
                           : (int) ((int64_t) h * p / down_parts);
     const int r1 = guided ? 4 * bounds[(size_t) p + 1]
@@ -1739,21 +1740,25 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                 const bool guided = guided_slice_on_ && f.n_ff % 32 == 0 && f.n_embd % 64 == 0;
                 const int gu_units = ready_fused_quant_ || guided ? (int) (f.n_ff / 32) : (int) f.n_ff;
                 dep_k_gu_ = (std::max)(1, (std::min)(gu_units, requested_gu));
-                dep_k_dn_tail_ = 0;
+                dep_k_dn_mid_ = dep_k_dn_tail_ = 0;
                 if (guided) {
-                    // 1.25x Gu task budget; only the final two Gu-completing experts
-                    // receive 64-row Down tiles. Earlier experts keep the coarse baseline.
-                    dep_k_gu_ = ReadyExpertDag::guided_parts_ratio(gu_units, requested_gu, nb, 5, 4);
-                    dep_k_dn_tail_ = (std::min)(40, (int) f.n_embd / 64);
+                    // Gu stays at the baseline task budget but uses 32-row aligned bounds.
+                    // The third-last Gu completion gets 160-row Down tiles; only the final
+                    // two completions get 80-row tiles (both are multiples of the 4-row SIMD quantum).
                     if (!ReadyExpertDag::build_guided_bounds(gu_units, dep_k_gu_, guided_gu_bounds_) ||
                         !ReadyExpertDag::build_guided_bounds((int) f.n_embd / 4, dep_k_dn_, guided_dn_bounds_))
                         std::abort();
                     const int down_units = (int) f.n_embd / 4;
+                    dep_k_dn_mid_ = (std::min)(16, down_units);
+                    dep_k_dn_tail_ = (std::min)(32, down_units);
+                    for (int p = 0; p <= dep_k_dn_mid_; ++p)
+                        guided_dn_mid_bounds_[p] = (int) ((int64_t) down_units * p / dep_k_dn_mid_);
                     for (int p = 0; p <= dep_k_dn_tail_; ++p)
                         guided_dn_tail_bounds_[p] = (int) ((int64_t) down_units * p / dep_k_dn_tail_);
                 }
                 ready_->reset(nb, dep_k_gu_, dep_k_dn_, 1, spin_before_sleep_, ready_fused_quant_,
-                              dep_k_dn_tail_, dep_k_dn_tail_ > 0 ? (std::min)(2, nb) : 0);
+                              dep_k_dn_tail_, dep_k_dn_tail_ > 0 ? (std::min)(2, nb) : 0,
+                              dep_k_dn_mid_, nb > 2 ? 1 : 0);
                 const auto a = std::chrono::steady_clock::now();
                 run_phase(10, n_ + (ready_host_ ? 1 : 0));
                 const auto b = std::chrono::steady_clock::now();
