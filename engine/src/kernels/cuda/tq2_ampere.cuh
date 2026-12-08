@@ -446,12 +446,31 @@ bool tq2_gpu_get_attributes(NativeExpertTq2GpuKernelAttributes* out) {
     return true;
 }
 
+template<int NT,bool FUSED,bool COUNT>
+bool tq2_gpu_gu_resource_nt() {
+    if constexpr(NT<=2) return tq2_gpu_resource_ok<tq2_gpu_gu_pair_kernel<NT,FUSED,COUNT>>();
+    else return tq2_gpu_resource_ok<tq2_gpu_gu_seq_kernel<NT,FUSED,COUNT>>();
+}
+template<int NT,bool FUSED,bool COUNT>
+dim3 tq2_gpu_launch_gu_nt(int64_t gy,cudaStream_t s,const unsigned long long* grp_ptr,
+    const int32_t* grp_start,const int32_t* n_groups,const int32_t* ent_tok,
+    const block_q8_1* xq,NativeExpertLayout L,float* gate,float* up,block_q8_1* hq) {
+    const dim3 grid((unsigned)(L.n_ff/32),(unsigned)gy);
+    if constexpr(NT<=2)
+        tq2_gpu_gu_pair_kernel<NT,FUSED,COUNT><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,xq,L,gate,up,hq);
+    else
+        tq2_gpu_gu_seq_kernel<NT,FUSED,COUNT><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,xq,L,gate,up,hq);
+    return grid;
+}
+template<int NT,bool FUSED>
+bool tq2_gpu_gu_get_attributes_nt(NativeExpertTq2GpuKernelAttributes* out) {
+    if constexpr(NT<=2) return tq2_gpu_get_attributes<tq2_gpu_gu_pair_kernel<NT,FUSED,false>>(out);
+    else return tq2_gpu_get_attributes<tq2_gpu_gu_seq_kernel<NT,FUSED,false>>(out);
+}
 bool tq2_gpu_gu_resource_ok(int nt,bool fused,bool count) {
 #define TQ2_GU_RES(N) if(nt==N) { \
-    if(N<=2) { if(fused) return count?tq2_gpu_resource_ok<tq2_gpu_gu_pair_kernel<N,true,true>>():tq2_gpu_resource_ok<tq2_gpu_gu_pair_kernel<N,true,false>>(); \
-               return count?tq2_gpu_resource_ok<tq2_gpu_gu_pair_kernel<N,false,true>>():tq2_gpu_resource_ok<tq2_gpu_gu_pair_kernel<N,false,false>>(); } \
-    if(fused) return count?tq2_gpu_resource_ok<tq2_gpu_gu_seq_kernel<N,true,true>>():tq2_gpu_resource_ok<tq2_gpu_gu_seq_kernel<N,true,false>>(); \
-    return count?tq2_gpu_resource_ok<tq2_gpu_gu_seq_kernel<N,false,true>>():tq2_gpu_resource_ok<tq2_gpu_gu_seq_kernel<N,false,false>>(); }
+    if(fused) return count?tq2_gpu_gu_resource_nt<N,true,true>():tq2_gpu_gu_resource_nt<N,true,false>(); \
+    return count?tq2_gpu_gu_resource_nt<N,false,true>():tq2_gpu_gu_resource_nt<N,false,false>(); }
     TQ2_GU_RES(1) TQ2_GU_RES(2) TQ2_GU_RES(3) TQ2_GU_RES(4) TQ2_GU_RES(6) TQ2_GU_RES(8)
 #undef TQ2_GU_RES
     return false;
@@ -459,27 +478,15 @@ bool tq2_gpu_gu_resource_ok(int nt,bool fused,bool count) {
 dim3 tq2_gpu_launch_gu(int nt,bool fused,bool count,int64_t gy,cudaStream_t s,
     const unsigned long long* grp_ptr,const int32_t* grp_start,const int32_t* n_groups,
     const int32_t* ent_tok,const block_q8_1* xq,NativeExpertLayout L,float* gate,float* up,block_q8_1* hq) {
-    const dim3 grid((unsigned)(L.n_ff/32),(unsigned)gy);
 #define TQ2_GU_LAUNCH(N) if(nt==N) { \
-    if(N<=2) { \
-      if(fused) { if(count) tq2_gpu_gu_pair_kernel<N,true,true><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,xq,L,gate,up,hq); \
-                  else tq2_gpu_gu_pair_kernel<N,true,false><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,xq,L,gate,up,hq); } \
-      else { if(count) tq2_gpu_gu_pair_kernel<N,false,true><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,xq,L,gate,up,hq); \
-             else tq2_gpu_gu_pair_kernel<N,false,false><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,xq,L,gate,up,hq); } \
-    } else { \
-      if(fused) { if(count) tq2_gpu_gu_seq_kernel<N,true,true><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,xq,L,gate,up,hq); \
-                  else tq2_gpu_gu_seq_kernel<N,true,false><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,xq,L,gate,up,hq); } \
-      else { if(count) tq2_gpu_gu_seq_kernel<N,false,true><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,xq,L,gate,up,hq); \
-             else tq2_gpu_gu_seq_kernel<N,false,false><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,xq,L,gate,up,hq); } \
-    } return grid; }
+    if(fused) return count?tq2_gpu_launch_gu_nt<N,true,true>(gy,s,grp_ptr,grp_start,n_groups,ent_tok,xq,L,gate,up,hq):tq2_gpu_launch_gu_nt<N,true,false>(gy,s,grp_ptr,grp_start,n_groups,ent_tok,xq,L,gate,up,hq); \
+    return count?tq2_gpu_launch_gu_nt<N,false,true>(gy,s,grp_ptr,grp_start,n_groups,ent_tok,xq,L,gate,up,hq):tq2_gpu_launch_gu_nt<N,false,false>(gy,s,grp_ptr,grp_start,n_groups,ent_tok,xq,L,gate,up,hq); }
     TQ2_GU_LAUNCH(1) TQ2_GU_LAUNCH(2) TQ2_GU_LAUNCH(3) TQ2_GU_LAUNCH(4) TQ2_GU_LAUNCH(6) TQ2_GU_LAUNCH(8)
 #undef TQ2_GU_LAUNCH
     return dim3(0,0,0);
 }
 bool tq2_gpu_gu_get_attributes(int nt,bool fused,NativeExpertTq2GpuKernelAttributes* out) {
-#define TQ2_GU_ATTR(N) if(nt==N) { \
-    if(N<=2) return fused?tq2_gpu_get_attributes<tq2_gpu_gu_pair_kernel<N,true,false>>(out):tq2_gpu_get_attributes<tq2_gpu_gu_pair_kernel<N,false,false>>(out); \
-    return fused?tq2_gpu_get_attributes<tq2_gpu_gu_seq_kernel<N,true,false>>(out):tq2_gpu_get_attributes<tq2_gpu_gu_seq_kernel<N,false,false>>(out); }
+#define TQ2_GU_ATTR(N) if(nt==N) return fused?tq2_gpu_gu_get_attributes_nt<N,true>(out):tq2_gpu_gu_get_attributes_nt<N,false>(out);
     TQ2_GU_ATTR(1) TQ2_GU_ATTR(2) TQ2_GU_ATTR(3) TQ2_GU_ATTR(4) TQ2_GU_ATTR(6) TQ2_GU_ATTR(8)
 #undef TQ2_GU_ATTR
     return false;
@@ -497,10 +504,10 @@ dim3 tq2_gpu_launch_down_rows(int64_t gy,cudaStream_t s,const unsigned long long
 bool tq2_gpu_down_resource_ok(int rows,int sw,int nt,bool count) {
     if(!tq2_gpu_down_shape_supported(rows,sw,nt)) return false;
 #define TQ2_DN_RES(R,S,N) if(rows==R&&sw==S&&nt==N) return count?tq2_gpu_resource_ok<tq2_gpu_down_rows_kernel<R,S,N,true>>():tq2_gpu_resource_ok<tq2_gpu_down_rows_kernel<R,S,N,false>>();
-    TQ2_DN_RES(2,8,1) TQ2_DN_RES(2,8,2) TQ2_DN_RES(2,8,3) TQ2_DN_RES(2,8,4) TQ2_DN_RES(2,8,6)
+    TQ2_DN_RES(2,8,1) TQ2_DN_RES(2,8,2) TQ2_DN_RES(2,8,3) TQ2_DN_RES(2,8,4) 
     TQ2_DN_RES(2,16,1) TQ2_DN_RES(2,16,2) TQ2_DN_RES(2,16,3) TQ2_DN_RES(2,16,4) TQ2_DN_RES(2,16,6) TQ2_DN_RES(2,16,8)
     TQ2_DN_RES(2,32,1) TQ2_DN_RES(2,32,2) TQ2_DN_RES(2,32,3) TQ2_DN_RES(2,32,4) TQ2_DN_RES(2,32,6) TQ2_DN_RES(2,32,8)
-    TQ2_DN_RES(4,8,1) TQ2_DN_RES(4,8,2) TQ2_DN_RES(4,8,3)
+    TQ2_DN_RES(4,8,1) TQ2_DN_RES(4,8,2) 
     TQ2_DN_RES(4,16,1) TQ2_DN_RES(4,16,2) TQ2_DN_RES(4,16,3) TQ2_DN_RES(4,16,4) TQ2_DN_RES(4,16,6)
     TQ2_DN_RES(4,32,1) TQ2_DN_RES(4,32,2) TQ2_DN_RES(4,32,3) TQ2_DN_RES(4,32,4) TQ2_DN_RES(4,32,6)
 #undef TQ2_DN_RES
@@ -509,10 +516,10 @@ bool tq2_gpu_down_resource_ok(int rows,int sw,int nt,bool count) {
 bool tq2_gpu_down_get_attributes(int rows,int sw,int nt,NativeExpertTq2GpuKernelAttributes* out) {
     if(!tq2_gpu_down_shape_supported(rows,sw,nt)) return false;
 #define TQ2_DN_ATTR(R,S,N) if(rows==R&&sw==S&&nt==N) return tq2_gpu_get_attributes<tq2_gpu_down_rows_kernel<R,S,N,false>>(out);
-    TQ2_DN_ATTR(2,8,1) TQ2_DN_ATTR(2,8,2) TQ2_DN_ATTR(2,8,3) TQ2_DN_ATTR(2,8,4) TQ2_DN_ATTR(2,8,6)
+    TQ2_DN_ATTR(2,8,1) TQ2_DN_ATTR(2,8,2) TQ2_DN_ATTR(2,8,3) TQ2_DN_ATTR(2,8,4) 
     TQ2_DN_ATTR(2,16,1) TQ2_DN_ATTR(2,16,2) TQ2_DN_ATTR(2,16,3) TQ2_DN_ATTR(2,16,4) TQ2_DN_ATTR(2,16,6) TQ2_DN_ATTR(2,16,8)
     TQ2_DN_ATTR(2,32,1) TQ2_DN_ATTR(2,32,2) TQ2_DN_ATTR(2,32,3) TQ2_DN_ATTR(2,32,4) TQ2_DN_ATTR(2,32,6) TQ2_DN_ATTR(2,32,8)
-    TQ2_DN_ATTR(4,8,1) TQ2_DN_ATTR(4,8,2) TQ2_DN_ATTR(4,8,3)
+    TQ2_DN_ATTR(4,8,1) TQ2_DN_ATTR(4,8,2) 
     TQ2_DN_ATTR(4,16,1) TQ2_DN_ATTR(4,16,2) TQ2_DN_ATTR(4,16,3) TQ2_DN_ATTR(4,16,4) TQ2_DN_ATTR(4,16,6)
     TQ2_DN_ATTR(4,32,1) TQ2_DN_ATTR(4,32,2) TQ2_DN_ATTR(4,32,3) TQ2_DN_ATTR(4,32,4) TQ2_DN_ATTR(4,32,6)
 #undef TQ2_DN_ATTR
@@ -522,10 +529,10 @@ dim3 tq2_gpu_launch_down_rows_dispatch(int rows,int sw,int nt,bool count,int64_t
     const unsigned long long* grp_ptr,const int32_t* grp_start,const int32_t* n_groups,
     const int32_t* ent_dst,const block_q8_1* hq,NativeExpertLayout L,float* out) {
 #define TQ2_DN_LAUNCH(R,S,N) if(rows==R&&sw==S&&nt==N) return count?tq2_gpu_launch_down_rows<R,S,N,true>(gy,s,grp_ptr,grp_start,n_groups,ent_dst,hq,L,out):tq2_gpu_launch_down_rows<R,S,N,false>(gy,s,grp_ptr,grp_start,n_groups,ent_dst,hq,L,out);
-    TQ2_DN_LAUNCH(2,8,1) TQ2_DN_LAUNCH(2,8,2) TQ2_DN_LAUNCH(2,8,3) TQ2_DN_LAUNCH(2,8,4) TQ2_DN_LAUNCH(2,8,6)
+    TQ2_DN_LAUNCH(2,8,1) TQ2_DN_LAUNCH(2,8,2) TQ2_DN_LAUNCH(2,8,3) TQ2_DN_LAUNCH(2,8,4) 
     TQ2_DN_LAUNCH(2,16,1) TQ2_DN_LAUNCH(2,16,2) TQ2_DN_LAUNCH(2,16,3) TQ2_DN_LAUNCH(2,16,4) TQ2_DN_LAUNCH(2,16,6) TQ2_DN_LAUNCH(2,16,8)
     TQ2_DN_LAUNCH(2,32,1) TQ2_DN_LAUNCH(2,32,2) TQ2_DN_LAUNCH(2,32,3) TQ2_DN_LAUNCH(2,32,4) TQ2_DN_LAUNCH(2,32,6) TQ2_DN_LAUNCH(2,32,8)
-    TQ2_DN_LAUNCH(4,8,1) TQ2_DN_LAUNCH(4,8,2) TQ2_DN_LAUNCH(4,8,3)
+    TQ2_DN_LAUNCH(4,8,1) TQ2_DN_LAUNCH(4,8,2) 
     TQ2_DN_LAUNCH(4,16,1) TQ2_DN_LAUNCH(4,16,2) TQ2_DN_LAUNCH(4,16,3) TQ2_DN_LAUNCH(4,16,4) TQ2_DN_LAUNCH(4,16,6)
     TQ2_DN_LAUNCH(4,32,1) TQ2_DN_LAUNCH(4,32,2) TQ2_DN_LAUNCH(4,32,3) TQ2_DN_LAUNCH(4,32,4) TQ2_DN_LAUNCH(4,32,6)
 #undef TQ2_DN_LAUNCH
