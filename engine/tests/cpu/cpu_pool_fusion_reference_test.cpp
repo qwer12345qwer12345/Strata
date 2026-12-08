@@ -74,19 +74,57 @@ void q8_1_ref(const float* x, block_q8_1* y, int64_t k) {
     }
 }
 
-struct NativeFmt { int d_act; int n_ff; bool had_d; };
-struct Tr {
-    void (*from_float)(const float*, void*, int64_t);
-};
+// x86_act.inc @ 07382b234 (blob 5f9ae4d349ee6b3f96d7efb71760f5a7d2604aee):
+// maxAbs/127, 127/maxAbs and _MM_ROUND_NEAREST (ties-to-even).
+enum class QuantContract { GenericRoundf, Avx2RoundEven };
+struct NativeFmt { int d_act; int n_ff; bool had_d; QuantContract contract; };
+struct Tr { void (*from_float)(const float*, void*, int64_t); };
 void q8_0_from_float(const float* x, void* y, int64_t n) {
     q8_0_ref(x, static_cast<block_q8_0*>(y), n);
 }
 void q8_1_from_float(const float* x, void* y, int64_t n) {
     q8_1_ref(x, static_cast<block_q8_1*>(y), n);
 }
-Tr traits(int type) {
-    if (type == kQ8_0) return {q8_0_from_float};
-    if (type == kQ8_1) return {q8_1_from_float};
+int round_to_even(float x) {
+    const float ax = std::fabs(x), lo = std::floor(ax), frac = ax - lo;
+    int q = (int)lo;
+    if (frac > 0.5f || (frac == 0.5f && (q & 1))) ++q;
+    return std::signbit(x) ? -q : q;
+}
+void q8_0_avx2_contract(const float* x, block_q8_0* y, int64_t k) {
+    for (int i=0;i<k/32;++i) {
+        float amax=0.0f;
+        for(int j=0;j<32;++j) amax=(std::max)(amax,std::fabs(x[i*32+j]));
+        const float d=amax/127.0f, id=amax!=0.0f?127.0f/amax:0.0f;
+        y[i].d=strata::quant::fp32_to_fp16(d);
+        for(int j=0;j<32;++j) y[i].qs[j]=(int8_t)round_to_even(x[i*32+j]*id);
+    }
+}
+void q8_1_avx2_contract(const float* x, block_q8_1* y, int64_t k) {
+    for(int i=0;i<k/32;++i) {
+        float amax=0.0f;
+        for(int j=0;j<32;++j) amax=(std::max)(amax,std::fabs(x[i*32+j]));
+        const float d=amax/127.0f, id=amax!=0.0f?127.0f/amax:0.0f;
+        y[i].d=strata::quant::fp32_to_fp16(d);
+        int sum=0;
+        for(int j=0;j<16;++j) {
+            y[i].qs[j]=(int8_t)round_to_even(x[i*32+j]*id);
+            y[i].qs[16+j]=(int8_t)round_to_even(x[i*32+16+j]*id);
+            sum+=y[i].qs[j]; sum+=y[i].qs[16+j];
+        }
+        y[i].s=strata::quant::fp32_to_fp16(sum*d);
+    }
+}
+void q8_0_avx2_from_float(const float*x,void*y,int64_t n){q8_0_avx2_contract(x,static_cast<block_q8_0*>(y),n);}
+void q8_1_avx2_from_float(const float*x,void*y,int64_t n){q8_1_avx2_contract(x,static_cast<block_q8_1*>(y),n);}
+Tr traits(int type, QuantContract contract) {
+    if(contract==QuantContract::Avx2RoundEven) {
+        if(type==kQ8_0)return {q8_0_avx2_from_float};
+        if(type==kQ8_1)return {q8_1_avx2_from_float};
+    } else {
+        if(type==kQ8_0)return {q8_0_from_float};
+        if(type==kQ8_1)return {q8_1_from_float};
+    }
     fail("unsupported activation type");
 }
 
@@ -99,7 +137,8 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     if (act_dump_on) fail("fixture must not enable act dump");
     if (q8k_avx2) fail("unexpected Q8_K AVX2 branch");
     if (q8k_avx1) fail("unexpected Q8_K AVX1 branch");
-    traits(f.d_act).from_float(h, dst, f.n_ff);
+    // native_expert.cpp:527-538 at 07382b234; Q8_0/Q8_1 fall through traits().from_float.
+    traits(f.d_act, f.contract).from_float(h, dst, f.n_ff);
 }
 
 // Baseline SplitBufMulti::ff producer arithmetic: exact SwiGLU expression used by
@@ -123,7 +162,7 @@ size_t row_bytes(int type, int rows) {
 void native_gu_quant_rows(const NativeFmt& f, const float* gate, const float* up, int nt,
                           void* const* hq, int r0, int r1) {
     alignas(64) float tmp[64];
-    const Tr q = traits(f.d_act);
+    const Tr q = traits(f.d_act, f.contract);
     for (int first = r0; first < r1; first += 64) {
         const int count = (std::min)(64, r1 - first);
         for (int t = 0; t < nt; ++t) {
@@ -200,8 +239,8 @@ void fill_case(Pattern pattern, int nt, std::vector<float>& gate, std::vector<fl
     }
 }
 
-bool run_case(int type, Pattern pattern, int nt, int slices) {
-    NativeFmt fmt{type, kNff, false};
+bool run_case(int type, QuantContract contract, Pattern pattern, int nt, int slices) {
+    NativeFmt fmt{type, kNff, false, contract};
     std::vector<float> gate, up;
     fill_case(pattern, nt, gate, up);
     std::vector<float> split_ff((size_t)nt*kNff);
@@ -239,14 +278,16 @@ int main() {
     constexpr std::array<int,3> slice_counts = {1,10,20};
     int cases = 0;
     for (int type : {kQ8_0,kQ8_1}) {
-        for (Pattern pattern : patterns) {
-            for (int nt = 1; nt <= kMaxTokens; ++nt) {
-                for (int slices : slice_counts) {
-                    require(run_case(type, pattern, nt, slices), "fused quant bytes must match native_quant_h");
-                    ++cases;
+        for (QuantContract contract : {QuantContract::GenericRoundf, QuantContract::Avx2RoundEven}) {
+            for (Pattern pattern : patterns) {
+                for (int nt = 1; nt <= kMaxTokens; ++nt) {
+                    for (int slices : slice_counts) {
+                        require(run_case(type, contract, pattern, nt, slices), "fused quant bytes must match native_quant_h");
+                        ++cases;
+                    }
                 }
             }
         }
     }
-    std::printf("PASS SwiGLU+native_quant_h Q8_0(34B)/Q8_1(36B): n_ff=640, nt=1..8, 6 edge patterns, 3 aligned slice layouts, %d byte-exact memcmp cases\n", cases);
+    std::printf("PASS SwiGLU+native_quant_h Q8_0(34B)/Q8_1(36B): Generic roundf + AVX2 ties-even, n_ff=640, nt=1..8, 6 edge patterns, 3 aligned slice layouts, %d byte-exact memcmp cases\\n", cases);
 }
