@@ -848,7 +848,7 @@ Verifier::~Verifier() {
     if (arena_) cudaFree(arena_);
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_p2_prior_, h_seq_, h_flag_, h_ymiss_,
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, qsa_history_rows_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
@@ -992,6 +992,21 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
+    const auto& p2_cfg = p2::runtime_config();
+    if (!p2_cfg.error.empty() || !p2_cfg.geometry(g.n_expert, ss.k, g.n_layers)) {
+        err = "verify: P2 configuration: " + (p2_cfg.error.empty() ? std::string("invalid model geometry/budget") : p2_cfg.error);
+        return false;
+    }
+    if (p2_cfg.on()) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+        err = "verify: P2 is currently supported only on CUDA"; return false;
+#else
+        if (peer_ != nullptr || remote_opt_ != nullptr || lb_ != 0 || (le_ >= 0 && le_ != g.n_layers) ||
+            g_route_prior() > 0 || route_resident_cfg().margin > 0 || tail_skip_rank() > 0) {
+            err = "verify: P2 requires solo CUDA verify and no legacy lossy routing"; return false;
+        }
+#endif
+    }
     g_diag_verifier.store(this);
     diag_verify_fn().store(&diag_active_verifier);
     for (auto& slot : g_live) {
@@ -1113,6 +1128,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+    if (ok && p2_cfg.prior_on)
+        ok = mapped((size_t) T * sizeof(p2::PriorRow), (void**) &h_p2_prior_, (void**) &m_p2_prior_);
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
@@ -1540,6 +1557,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                        device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS"));
 #endif
         if (device_hits_) device_plan_ = false;
+        // A P2 doorbell group must always be served by the host; in particular
+        // device_plan may skip the CPU flag on an all-hit group. Use host planning
+        // for both policies; the whole-stage all-resident graph remains intact.
+        if (p2_cfg.on()) { device_plan_ = false; device_hits_ = false; }
     }
     // (halo's STRATA_VERIFY_RESIDENT=1 is this window's all_resident_ graph above, which 0.1.39 has on by default)
     if (g_qfuse() || g_qfuse_hc()) {   // S26: the HC read's q8_1 group counters, zeroed once (each launch leaves them zero)
@@ -1608,6 +1629,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int64_t N = g.n_embd, HC = g.hc, K = ss.k, C = g.ssm_conv_channels, ZV = g.ssm_value_dim;
     const int64_t HV = g.ssm_v_heads, HK = g.ssm_k_heads, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
     const int64_t IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, MT = max_t_;
+    const auto& p2_cfg = p2::runtime_config();
+    if (p2_cfg.on() && (batch_rec_ || peer_ != nullptr || remote_opt_ != nullptr || next_ != nullptr ||
+                        lb_ != 0 || le_ != g.n_layers || device_plan_ || device_hits_ ||
+                        g_route_prior() > 0 || route_resident_cfg().margin > 0 || tail_skip_rank() > 0)) {
+        err = "verify: P2 unsupported graph or legacy routing conflict"; return false;
+    }
+    const bool p2_miss = p2_cfg.miss_on && !ar_on();
+    [[maybe_unused]] const bool p2_prior = p2_cfg.prior_on && !ar_on();
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
@@ -2884,6 +2913,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
         // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000
         // -4.2% / +11.0%, so it only helps a card that streams most experts).
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (p2_prior)
+            route_gated_prior(logits_ + tb * NE, hits_.d_res + l * NE, ids_ + tb * K, w_ + tb * K,
+                              n, (int) NE, (int) K, p2_cfg.prior, m_p2_prior_ + tb, cs);
+#endif
         const float route_prior = g_route_prior();
         if (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr)
             route_prior_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert, route_prior, ids_ + tb * K, w_ + tb * K, n, cs);
@@ -2924,7 +2958,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
             // whatever the device's residency table says (pipelined windows)
-            if (remote_opt_ || always_publish_)
+            // The existing doorbell copies one route entry per thread (1024 threads).
+            if (p2_miss && (int64_t)n * K > 1024) {
+                err = "verify: P2 mapped doorbell exceeds 1024 route entries"; return false;
+            }
+            if (remote_opt_ || always_publish_ || p2_miss)
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
             else {
@@ -3153,6 +3191,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        // Both explicit and fused CPU row copies above wait on m_flag_. The
+        // host wrote h_w_ before raising that same flag. No expert computation
+        // consumed w_; all combine variants now see the returned weights.
+        if (p2_miss)
+            route_return_weights(w_ + tb * K, m_w_ + tb * K, n * (int) K, cs);
+#endif
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
         if (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
@@ -4495,10 +4540,24 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         sink_.peer_signals_flag = false;
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
+        const auto& p2_cfg = p2::runtime_config();
+        if (p2_cfg.prior_on && h_p2_prior_ != nullptr && !ar_on())
+            for (int t = tb; t < tb+n; ++t) p2_stats_.add(h_p2_prior_[t]);
+        if (p2_cfg.prior_on) sink_.p2_prior_active = !ar_on();
+        if (p2_cfg.miss_on && !ar_on()) {
+            sink_.p2_weights = h_w_ + (size_t) tb * ss.k;
+            sink_.p2_stats = &p2_stats_;
+            sink_.p2_protect = p2_cfg.protected_layer(l, g.n_layers);
+        }
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+        if (p2_cfg.prior_on) sink_.p2_prior_active = false;
+        if (p2_cfg.miss_on) {
+            sink_.p2_weights = nullptr;
+            sink_.p2_stats = nullptr;
+        }
         if (remote_opt_) remote_opt_->end();
         VDBG("layer %lld served\n", (long long) l);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", k, l,

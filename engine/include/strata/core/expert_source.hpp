@@ -22,6 +22,7 @@
 #pragma once
 
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/p2_route_runtime.hpp"
 #include "strata/core/inclusive_host.hpp"
 #include "strata/core/fetch_dampener.hpp"
 #include "strata/core/fetch_window_diag.hpp"
@@ -444,6 +445,11 @@ struct GpuPlanSink {
     void (*lookahead_submit)(void*, int64_t, int64_t, int32_t, const uint8_t*, size_t) = nullptr;
     unsigned long long (*lookahead_take)(void*, int64_t, int32_t, size_t) = nullptr;
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
+    // P2 serial verifier: borrowed only for the current pool callback; host-only.
+    float* p2_weights = nullptr; // original mapped route, returned in place before CPU completion
+    p2::RuntimeStats* p2_stats = nullptr;
+    bool p2_protect = false;
+    bool p2_prior_active = false; // certify final-visit fetch overwrite when routing reads device residency
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with

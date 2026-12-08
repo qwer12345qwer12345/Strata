@@ -109,6 +109,8 @@ public:
     float* h_x() const { return h_x_; }
     int32_t* h_ids() const { return h_ids_; }
     float* h_ymiss() const { return h_ymiss_; }
+    const p2::RuntimeStats& p2_stats() const { return p2_stats_; }
+    void p2_reset_stats() { p2_stats_ = {}; }
     void set_peer(PeerExperts* peer, int parity = 0);
     bool peer_autonomous() const { return peer_autonomous_; }
 
@@ -806,6 +808,9 @@ private:
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
+    p2::PriorRow* h_p2_prior_ = nullptr;
+    p2::PriorRow* m_p2_prior_ = nullptr;
+    p2::RuntimeStats p2_stats_{};
     uint32_t* h_seq_ = nullptr;  uint32_t* m_seq_ = nullptr;
     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;
     uint32_t* h_flagA_ = nullptr; uint32_t* m_flagA_ = nullptr;  // the GPU plan is in place
