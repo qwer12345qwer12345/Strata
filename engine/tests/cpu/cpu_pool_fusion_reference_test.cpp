@@ -38,14 +38,14 @@ void q8_0_ref(const float* x, block_q8_0* y, int64_t k) {
         float amax = 0.0f;
         for (int j = 0; j < 32; ++j) {
             const float v = x[i*32 + j];
-            amax = (amax > std::fabs(v)) ? amax : std::fabs(v);
+            amax = (amax > fabsf(v)) ? amax : fabsf(v);
         }
         const float d = amax / ((1 << 7) - 1);
         const float id = d ? 1.0f/d : 0.0f;
         y[i].d = strata::quant::fp32_to_fp16(d);
         for (int j = 0; j < 32; ++j) {
             const float x0 = x[i*32 + j]*id;
-            y[i].qs[j] = (int8_t) std::round(x0);
+            y[i].qs[j] = (int8_t) roundf(x0);
         }
     }
 }
@@ -56,7 +56,7 @@ void q8_1_ref(const float* x, block_q8_1* y, int64_t k) {
         float amax = 0.0f;
         for (int j = 0; j < 32; ++j) {
             const float v = x[i*32 + j];
-            amax = (amax > std::fabs(v)) ? amax : std::fabs(v);
+            amax = (amax > fabsf(v)) ? amax : fabsf(v);
         }
         const float d = amax / ((1 << 7) - 1);
         const float id = d ? 1.0f/d : 0.0f;
@@ -65,8 +65,8 @@ void q8_1_ref(const float* x, block_q8_1* y, int64_t k) {
         for (int j = 0; j < 16; ++j) {
             const float v0 = x[i*32 + j]*id;
             const float v1 = x[i*32 + 16 + j]*id;
-            y[i].qs[j] = (int8_t) std::round(v0);
-            y[i].qs[16 + j] = (int8_t) std::round(v1);
+            y[i].qs[j] = (int8_t) roundf(v0);
+            y[i].qs[16 + j] = (int8_t) roundf(v1);
             sum += y[i].qs[j];
             sum += y[i].qs[16 + j];
         }

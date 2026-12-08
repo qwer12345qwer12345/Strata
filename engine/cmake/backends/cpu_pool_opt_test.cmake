@@ -10,9 +10,21 @@ set_tests_properties(cpu_pool_opt_test PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 7
 
 add_executable(cpu_pool_sched_test "${CMAKE_CURRENT_LIST_DIR}/../../tests/cpu/cpu_pool_sched_test.cpp")
 target_compile_features(cpu_pool_sched_test PRIVATE cxx_std_20)
-target_link_libraries(cpu_pool_sched_test PRIVATE strata_kernels_cpu)
+target_include_directories(cpu_pool_sched_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include")
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(cpu_pool_sched_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 endif()
 add_test(NAME cpu_pool_sched_test COMMAND cpu_pool_sched_test)
 set_tests_properties(cpu_pool_sched_test PROPERTIES TIMEOUT 300)
+
+# These gates are pure C++20: no CUDA, AVX-VNNI or engine-library dependency.
+foreach(test_name IN ITEMS cpu_pool_unpack_tsan_test cpu_pool_fusion_reference_test)
+  add_executable(${test_name} "${CMAKE_CURRENT_LIST_DIR}/../../tests/cpu/${test_name}.cpp")
+  target_compile_features(${test_name} PRIVATE cxx_std_20)
+  target_include_directories(${test_name} PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(${test_name} PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+  endif()
+  add_test(NAME ${test_name} COMMAND ${test_name})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 300)
+endforeach()

@@ -1,47 +1,51 @@
-name: CPU pool ThreadSanitizer
+name: CPU pool pure-C++ parity and ThreadSanitizer
 
 on:
   pull_request:
     paths:
       - .github/workflows/cpu-pool-tsan.yml
-      - engine/CMakeLists.txt
-      - engine/CMakePresets.json
-      - engine/cmake/**
-      - engine/include/strata/kernels/cpu/**
+      - engine/include/strata/kernels/cpu/ready_expert_dag.hpp
+      - engine/include/strata/kernels/cpu/tq_shared_unpack.hpp
+      - engine/include/strata/kernels/cpu/tq_cpu.hpp
       - engine/include/strata/platform/cpu_relax.hpp
-      - engine/src/kernels/cpu/**
-      - engine/tests/cpu/cpu_pool_opt_test.cpp
+      - engine/tests/cpu/cpu_pool_unpack_tsan_test.cpp
+      - engine/tests/cpu/cpu_pool_fusion_reference_test.cpp
+      - engine/tests/cpu/cpu_pool_sched_test.cpp
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: cpu-pool-tsan-${{ github.ref }}
+  group: cpu-pool-pure-tsan-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  cpu-pool-tsan:
-    name: CPU native experts / TSan
+  pure-cpu:
+    name: GCC C++20 / byte parity / 24-thread TSan
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Configure native CPU test build with TSan
+      - name: Compiler
+        run: g++ --version
+      - name: Build and run Q8_0/Q8_1 byte parity
         run: |
-          cmake --preset cpu-check-native \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g -O1" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
-        working-directory: engine
-      - name: Build deterministic CPU pool test
-        run: cmake --build build/cpu-check-native --target cpu_pool_opt_test cpu_pool_sched_test --parallel 2
-        working-directory: engine
-      - name: Run 24-thread TSan stress and byte-parity checks
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -I engine/include \
+            engine/tests/cpu/cpu_pool_fusion_reference_test.cpp -o /tmp/cpu_pool_fusion_reference_test
+          /usr/bin/time -f 'FUSION_ELAPSED=%e sec' /tmp/cpu_pool_fusion_reference_test
+      - name: Build and run layer-tail scheduler simulation and DAG stress
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I engine/include \
+            engine/tests/cpu/cpu_pool_sched_test.cpp -o /tmp/cpu_pool_sched_test
+          /usr/bin/time -f 'SCHED_ELAPSED=%e sec' /tmp/cpu_pool_sched_test
+      - name: Build and run 24-thread shared-unpack TSan regression
         env:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
-        run: ctest --test-dir build/cpu-check-native -R '^cpu_pool_opt_test
- --output-on-failure
-        working-directory: engine
+        run: |
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=thread \
+            -fno-omit-frame-pointer -pthread -I engine/include \
+            engine/tests/cpu/cpu_pool_unpack_tsan_test.cpp -o /tmp/cpu_pool_unpack_tsan_test
+          /usr/bin/time -f 'UNPACK_TSAN_ELAPSED=%e sec' /tmp/cpu_pool_unpack_tsan_test
