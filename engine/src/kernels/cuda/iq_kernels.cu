@@ -7471,10 +7471,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #undef STRATA_GU_AMD
 #endif
 #if STRATA_EXPERT_NIBBLE_BUILT
-    if (nib_layout(L))   // STRATA_EXPERT_NIBBLE: a converted layer's VRAM slots, native_gu_multi_kernel's grid and bits
+    if (nib_layout(L)) {  // STRATA_EXPERT_NIBBLE: a converted layer's VRAM slots, native_gu_multi_kernel's grid and bits
         launch_gu_nib(L, dim3((unsigned) (strata::core::nibble::kRows / 16), (unsigned) gy), s, grp_ptr, grp_start,
                       n_groups, ent_tok, X, gate, up);
-    else
+    } else {
 #endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     const int raw_ntcap=tq2_gpu_nt_capacity(cap_entries);
@@ -7495,6 +7495,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #undef STRATA_GU
         default: std::fprintf(stderr, "native_expert_grouped: gate/up type %d\n", L.gu_type); std::exit(1);
     }
+#if STRATA_EXPERT_NIBBLE_BUILT
+    }
+#endif
 #if STRATA_EXP_LAYOUTS
     }
 #endif
