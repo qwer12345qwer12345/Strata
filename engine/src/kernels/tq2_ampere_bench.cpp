@@ -294,11 +294,11 @@ bool run_fused_gu(Case& c,int iters) {
     return pass;
 }
 bool down_shape_supported(int rows,int sw,int nt) {
-    const int budget=(sw==8?2:1)*rows*nt+34;
+    const int budget=(sw==8?3:1)*rows*nt+34;
     if(budget>64) return false;
-    if(rows==2&&sw==8) return nt<=6;
+    if(rows==2&&sw==8) return nt<=4;
     if(rows==2) return true;
-    if(sw==8) return nt<=3;
+    if(sw==8) return nt<=2;
     return nt<=6;
 }
 bool run_down(Case& c,int rows,int sw,int iters) {
@@ -344,7 +344,7 @@ bool check_down_rejected(Case& c,int rows,int sw) {
     K::native_expert_tq2_gpu_set_decode_counting(false);
     const bool refused=!K::native_expert_tq2_gpu_bench_launch_down_rows(rows,sw,c.nt,1,c.grp_ptr,c.grp_start,
         c.n_groups,c.ent_dst,c.hq,c.L,c.out,c.stream);
-    const int budget=(sw==8?2:1)*rows*c.nt+34;
+    const int budget=(sw==8?3:1)*rows*c.nt+34;
     std::printf("DOWN_PRUNED nt=%d R=%d SW=%d estimated_regs=%d refused=%d %s\n",
         c.nt,rows,sw,budget,(int)refused,refused?"PASS":"FAIL");
     return refused;
@@ -357,7 +357,7 @@ bool run_full(Case& c) {
     K::native_expert_tq2_gpu_set_decode_counting(false); K::native_expert_tq2_gpu_reset_stats();
     if(!poison(c,c.out,bytes)||!capture(c,0,base)||!launch(base,c)||!wait_stream(c)||
        !cuda_ok(cudaMemcpy(baseline.data(),c.out,bytes,cudaMemcpyDeviceToHost),"full baseline")) return false;
-    const int sw=c.nt<=6?8:16;
+    const int sw=c.nt<=4?8:16;
     set_env("STRATA_TQ2_GPU_GU_PAIR","1"); set_env("STRATA_TQ2_GPU_DOWN_ROWS","2");
     set_env("STRATA_TQ2_GPU_DOWN_SUBWARP",sw==8?"8":"16");
     K::native_expert_tq2_gpu_set_decode_counting(true); K::native_expert_tq2_gpu_reset_stats();

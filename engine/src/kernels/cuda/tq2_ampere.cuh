@@ -254,6 +254,7 @@ __global__ void __launch_bounds__(256,4) tq2_gpu_down_rows_kernel(
         if(n<=0) continue;
         if(n>NT) continue;
         if(blockIdx.x==0&&threadIdx.x==0) atomicAdd(&g_tq2_gpu_device_stats[2],(unsigned long long)n);
+        const uint8_t* blob=(const uint8_t*)grp_ptr[g];
         const uint32_t* src=reinterpret_cast<const uint32_t*>(hq+(size_t)e0*20);
         const int words=n*20*9;
         __syncthreads();
@@ -261,14 +262,16 @@ __global__ void __launch_bounds__(256,4) tq2_gpu_down_rows_kernel(
         __syncthreads();
         const bool count_lane=(t==0);
         if constexpr(SW==8) {
-            float a[R][NT],b[R][NT];
+            // Exact row_dot_40_sub8 tree: s=(t,t+32), s16=(t+16),
+            // s8=(t+8), s24=(t+24), then RN(s,s16) + RN(s8,s24).
+            float a[R][NT],a16[R][NT],b[R][NT];
 #pragma unroll
             for(int rr=0;rr<R;++rr)
 #pragma unroll
-                for(int c=0;c<NT;++c) a[rr][c]=b[rr][c]=0.0f;
+                for(int c=0;c<NT;++c) a[rr][c]=a16[rr][c]=b[rr][c]=0.0f;
             tq2_down_accum_term<R,NT,true,false,COUNT>(blob,L,row_base,t,n,sh_hq,a,s_grid,count_lane);
             tq2_down_accum_term<R,NT,true,false,COUNT>(blob,L,row_base,t+32,n,sh_hq,a,s_grid,count_lane);
-            tq2_down_accum_term<R,NT,true,true,COUNT>(blob,L,row_base,t+16,n,sh_hq,a,s_grid,count_lane);
+            tq2_down_accum_term<R,NT,true,false,COUNT>(blob,L,row_base,t+16,n,sh_hq,a16,s_grid,count_lane);
             tq2_down_accum_term<R,NT,true,false,COUNT>(blob,L,row_base,t+8,n,sh_hq,b,s_grid,count_lane);
             tq2_down_accum_term<R,NT,true,true,COUNT>(blob,L,row_base,t+24,n,sh_hq,b,s_grid,count_lane);
 #pragma unroll
@@ -277,10 +280,11 @@ __global__ void __launch_bounds__(256,4) tq2_gpu_down_rows_kernel(
                 if(row<L.n_embd) {
 #pragma unroll
                     for(int c=0;c<NT;++c) if(c<n) {
-                        float v=__fadd_rn(a[rr][c],b[rr][c]);
+                        const float v=__fadd_rn(__fadd_rn(a[rr][c],a16[rr][c]),b[rr][c]);
+                        float sum=v;
 #pragma unroll
-                        for(int o=4;o>0;o>>=1) v+=__shfl_xor_sync(0xffffffffu,v,o);
-                        if(t==0) out[(size_t)ent_dst[e0+c]*L.n_embd+row]=v;
+                        for(int o=4;o>0;o>>=1) sum+=__shfl_xor_sync(0xffffffffu,sum,o);
+                        if(t==0) out[(size_t)ent_dst[e0+c]*L.n_embd+row]=sum;
                     }
                 }
             }
@@ -356,15 +360,17 @@ int tq2_gpu_nt_capacity(int64_t cap_entries) {
     return 0;
 }
 int tq2_gpu_down_register_budget(int rows,int sw,int nt) {
-    return (sw==8?2:1)*rows*nt+5+5+8+12+4;
+    // SW8 preserves s, s16 and s8 separately; SW16/32 distribute those
+    // partials across 8-lane banks and need one accumulator per entry.
+    return (sw==8?3:1)*rows*nt+5+5+8+12+4;
 }
 bool tq2_gpu_down_shape_supported(int rows,int sw,int nt) {
     if((rows!=2&&rows!=4)||(sw!=8&&sw!=16&&sw!=32)||
        !(nt==1||nt==2||nt==3||nt==4||nt==6||nt==8)||
        tq2_gpu_down_register_budget(rows,sw,nt)>64) return false;
-    if(rows==2&&sw==8) return nt<=6;
+    if(rows==2&&sw==8) return nt<=4;
     if(rows==2) return true;
-    if(sw==8) return nt<=3;
+    if(sw==8) return nt<=2;
     return nt<=6;
 }
 int tq2_gpu_down_shared_bytes(int nt) { return 4096+nt*20*36; }
