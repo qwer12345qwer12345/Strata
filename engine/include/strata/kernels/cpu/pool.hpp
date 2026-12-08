@@ -412,6 +412,7 @@ private:
     std::unique_ptr<TqActCache> shared_tq_cache_;
     bool fused_swiglu_q8_on_ = false, guided_slice_on_ = false, ready_fused_quant_ = false;
     int guided_gu_bounds_[kMaxTasks + 1]{}, guided_dn_bounds_[kMaxTasks + 1]{};
+    int guided_dn_tail_bounds_[kMaxTasks + 1]{};
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows
     // are cut into one slice per NUMA node (slice k = rows [per*k/2, per*(k+1)/2) of the gate/up or down matrix, the
     // part the resident complement places on node k in step B), and each node's threads claim and count on their own
@@ -457,8 +458,9 @@ private:
     };
     std::unique_ptr<DepExpert[]> dep_;   // kMaxSplitMulti
     bool dep_on_ = true;                 // STRATA_POOL_DEP, read once in the constructor
-    int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1;   // the current batch: experts, gate/up tasks per expert, down tasks per expert
-    void dep_task(int i, int diagnostic_worker, bool ready = false);
+    int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1, dep_k_dn_tail_ = 0;   // early and layer-tail Down tasks per expert
+    void dep_task(int i, int diagnostic_worker, bool ready = false, int ready_expert = -1, int ready_part = -1,
+                  int ready_down_parts = 0);
     // Mode 10: a ready-only epoch; mode 9 remains the L3 prefetch path.
     std::unique_ptr<ReadyExpertDag> ready_;
     bool ready_host_ = false;

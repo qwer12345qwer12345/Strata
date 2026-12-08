@@ -1463,7 +1463,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
 }
 
 // BW-G: task i of a mode-7 batch (see DepExpert in pool.hpp): i < nb * k_gu = gate/up rows, then down rows.
-void ExpertPool::dep_task(int i, int diagnostic_worker, bool ready) {
+void ExpertPool::dep_task(int i, int diagnostic_worker, bool ready, int ready_expert, int ready_part,
+                           int ready_down_parts) {
     const NativeFmt& f = *nfmt_;
     const int ngu = dep_nb_ * dep_k_gu_;
     if (i < ngu) {
@@ -1498,7 +1499,9 @@ void ExpertPool::dep_task(int i, int diagnostic_worker, bool ready) {
         return;
     }
     const int j = i - ngu;
-    const int e = j / dep_k_dn_, p = j % dep_k_dn_;
+    const int e = ready ? ready_expert : j / dep_k_dn_;
+    const int p = ready ? ready_part : j % dep_k_dn_;
+    const int down_parts = ready ? ready_down_parts : dep_k_dn_;
     DepExpert& d = dep_[(size_t) e];
     SplitBufMulti& sb = split_multi_[(size_t) e];
     if (!ready) {
@@ -1521,11 +1524,13 @@ void ExpertPool::dep_task(int i, int diagnostic_worker, bool ready) {
     if (wait_ns > 0) dg_w_[(size_t) diagnostic_worker].dependency_wait.fetch_add(wait_ns, std::memory_order_relaxed);
     }
     const int h = (int) f.n_embd;
-    const bool guided = ready && guided_slice_on_ && f.n_ff % 32 == 0 && h % 4 == 0;
-    const int r0 = guided ? 4 * guided_dn_bounds_[(size_t) p]
-                          : (int) ((int64_t) h * p / dep_k_dn_);
-    const int r1 = guided ? 4 * guided_dn_bounds_[(size_t) p + 1]
-                          : (int) ((int64_t) h * (p + 1) / dep_k_dn_);
+    const bool guided = ready && guided_slice_on_ && f.n_ff % 32 == 0 && h % 64 == 0;
+    const bool tail = guided && dep_k_dn_tail_ > 0 && down_parts == dep_k_dn_tail_;
+    const int* bounds = tail ? guided_dn_tail_bounds_ : guided_dn_bounds_;
+    const int r0 = guided ? 4 * bounds[(size_t) p]
+                          : (int) ((int64_t) h * p / down_parts);
+    const int r1 = guided ? 4 * bounds[(size_t) p + 1]
+                          : (int) ((int64_t) h * (p + 1) / down_parts);
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
@@ -1546,7 +1551,8 @@ void ExpertPool::ready_drain(int diagnostic_worker) {
             for (int t = 0; t < mjobs_[task.expert].nt; ++t)
                 native_quant_h(*nfmt_, sb.ff[t], sb.hq[t]);
         } else
-            dep_task(dep_nb_ * dep_k_gu_ + task.expert * dep_k_dn_ + task.part, diagnostic_worker, true);
+            dep_task(dep_nb_ * dep_k_gu_, diagnostic_worker, true, task.expert, task.part,
+                     ready_->down_parts(task.expert));
         if (diagnostic_worker >= 0) {
             auto& w = dg_w_[(size_t)diagnostic_worker];
             w.busy.fetch_add(now_ns() - started, std::memory_order_relaxed);
@@ -1730,17 +1736,24 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                         }
                     }
                 }
-                const bool guided = guided_slice_on_ && f.n_ff % 32 == 0 && f.n_embd % 4 == 0;
+                const bool guided = guided_slice_on_ && f.n_ff % 32 == 0 && f.n_embd % 64 == 0;
                 const int gu_units = ready_fused_quant_ || guided ? (int) (f.n_ff / 32) : (int) f.n_ff;
                 dep_k_gu_ = (std::max)(1, (std::min)(gu_units, requested_gu));
+                dep_k_dn_tail_ = 0;
                 if (guided) {
-                    dep_k_gu_ = ReadyExpertDag::guided_parts(gu_units, requested_gu, nb);
-                    dep_k_dn_ = ReadyExpertDag::guided_parts((int) f.n_embd / 4, dep_k_dn_, nb, 3);
+                    // 1.25x Gu task budget; only the final two Gu-completing experts
+                    // receive 64-row Down tiles. Earlier experts keep the coarse baseline.
+                    dep_k_gu_ = ReadyExpertDag::guided_parts_ratio(gu_units, requested_gu, nb, 5, 4);
+                    dep_k_dn_tail_ = (std::min)(40, (int) f.n_embd / 64);
                     if (!ReadyExpertDag::build_guided_bounds(gu_units, dep_k_gu_, guided_gu_bounds_) ||
                         !ReadyExpertDag::build_guided_bounds((int) f.n_embd / 4, dep_k_dn_, guided_dn_bounds_))
                         std::abort();
+                    const int down_units = (int) f.n_embd / 4;
+                    for (int p = 0; p <= dep_k_dn_tail_; ++p)
+                        guided_dn_tail_bounds_[p] = (int) ((int64_t) down_units * p / dep_k_dn_tail_);
                 }
-                ready_->reset(nb, dep_k_gu_, dep_k_dn_, 1, spin_before_sleep_, ready_fused_quant_);
+                ready_->reset(nb, dep_k_gu_, dep_k_dn_, 1, spin_before_sleep_, ready_fused_quant_,
+                              dep_k_dn_tail_, dep_k_dn_tail_ > 0 ? (std::min)(2, nb) : 0);
                 const auto a = std::chrono::steady_clock::now();
                 run_phase(10, n_ + (ready_host_ ? 1 : 0));
                 const auto b = std::chrono::steady_clock::now();
