@@ -1,0 +1,3 @@
+========= COMPUTE-SANITIZER
+PASS: P2 generic CUDA graph replay and mapped weight return
+========= ERROR SUMMARY: 0 errors
